@@ -23,6 +23,7 @@ finds exactly one 88-byte CERT value.
 packages. Details: docs/devices.md, "Granary 2 Vision".
 """
 import argparse
+import hashlib
 import os
 import sqlite3
 import sys
@@ -69,6 +70,15 @@ def find_cert_rows(conn: sqlite3.Connection) -> list[dict]:
     return by_key or by_id
 
 
+def md5_of(path: str) -> str:
+    """The same checksum as md5sum on the feeder, to check a copy arrived whole."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _remove_created(paths: set, db: str) -> None:
     for p in (db + "-wal", db + "-shm"):
         if p not in paths and os.path.exists(p) and os.path.getsize(p) in (0, 32768):
@@ -93,13 +103,24 @@ def main() -> int:
     existed = {p for p in (args.db + "-wal", args.db + "-shm") if os.path.exists(p)}
     has_wal = os.path.exists(args.db + "-wal") and os.path.getsize(args.db + "-wal") > 0
     mode = "rw" if args.set is not None and args.yes else "ro"
+    print("File: %s, %d bytes, md5 %s" % (args.db, os.path.getsize(args.db), md5_of(args.db)))
     try:
         conn = sqlite3.connect("file:%s?mode=%s" % (args.db, mode), uri=True)
+        # A copy taken while the feeder was writing to it can be half old, half new.
+        check = [r[0] for r in conn.execute("PRAGMA integrity_check")]
         rows = find_cert_rows(conn)
         journal = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
     except sqlite3.DatabaseError as exc:
         print("Could not read %s as an SQLite database: %s" % (args.db, exc))
+        print("If it is a copy, it may be incomplete or taken mid-write: copy it off the feeder again.")
         return 2
+    if check != ["ok"]:
+        print("The database is damaged (SQLite integrity check: %s)." % "; ".join(check[:3]))
+        print("If it is a copy, it may have been taken while the feeder was writing: copy it again.")
+        if args.set is not None:
+            print("Nothing is written.")
+        return 2
+    print("Integrity check: ok")
     if journal == "wal":
         # Recent changes may sit in the -wal file next to the database, not in it.
         print("Note: this database uses a write-ahead log (%s-wal). %s" % (
@@ -159,10 +180,22 @@ def main() -> int:
         # Its mode stays as it was; only the contents move into the file.
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.close()
+    # Check what was written, then remove the empty log files SQLite leaves (or makes) here.
+    with sqlite3.connect("file:%s?mode=ro" % args.db, uri=True) as after:
+        ok = [r[0] for r in after.execute("PRAGMA integrity_check")] == ["ok"]
+        still = [r["blob"][TLS_OFFSET] for r in find_cert_rows(after)]
+    after.close()
     for leftover in (args.db + "-wal", args.db + "-shm"):
-        if os.path.exists(leftover) and os.path.getsize(leftover) == 0:
+        if os.path.exists(leftover) and (os.path.getsize(leftover) == 0
+                                         or (leftover.endswith("-shm") and not os.path.exists(args.db + "-wal"))):
             os.remove(leftover)
+    if not ok or still != [args.set]:
+        print("The written file did not check out (integrity %s, byte 0x10 now %s). Use the backup %s."
+              % ("ok" if ok else "FAILED", still, backup))
+        return 1
     print("Byte 0x10 set from %d to %d. Original kept as %s (a complete copy)." % (current, args.set, backup))
+    print("The changed file's md5 is %s: after copying it to the feeder, md5sum there must show the same."
+          % md5_of(args.db))
     print("Copy %s back to /oem/database/device_params_new.db on the feeder and reboot it." % os.path.basename(args.db))
     if journal == "wal" or has_wal:
         print("IMPORTANT: when you put it back, delete the feeder's device_params_new.db-wal and -shm files at the")
