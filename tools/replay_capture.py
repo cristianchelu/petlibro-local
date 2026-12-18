@@ -52,17 +52,46 @@ def _built_in(model):
     # PLAF203 firmware 3.1.49+; the PLAF205 firmware has the same handler).
     binding = [(0.0, "system", {"cmd": "BINDING", "ts": ts, "msgId": uuid.uuid4().hex})] \
         if model in ("PLAF203", "PLAF205") else []
-    if model == "PLAF205":
-        # A guess: the firmware wants the reply to carry a cameraId, so the request
-        # probably carries the feeder's own (never captured).
-        binding[0][2].update(cameraId=SIM_CAMERA_ID, bindId=1)
+    start = {"cmd": "DEVICE_START_EVENT", "ts": ts, "msgId": uuid.uuid4().hex, "success": True,
+             "pid": model, "hardwareVersion": "1.0.0", "softwareVersion": "1.0.0"}
     attrs = {"cmd": "ATTR_PUSH_EVENT", "ts": ts, "surplusGrain": True, "grainOutletState": True,
              "electricQuantity": 100, "powerType": 3, "volume": 40}
+    extra = []
     if model == "PLAF205":
+        # The PLAF205's own BINDING (reportUserId) carries no cameraId; its start event does
+        # (spec §14.1). Here the start event comes first, so the app knows the id when the
+        # BINDING arrives; on a real feeder the order is not known.
+        binding = [(0.2, "system", {"cmd": "BINDING", "ts": ts, "msgId": uuid.uuid4().hex, "memberId": "0",
+                                    "pid": model, "mac": "00:00:00:00:00:00", "hardwareVersion": "1.0.0",
+                                    "softwareVersion": "1.1.39", "barcode": "SIM", "bowlMode": "DOUBLE_BOWL"})]
+        start.update(cameraId=SIM_CAMERA_ID, mac="00:00:00:00:00:00", softwareVersion="1.1.39",
+                     restartReason="powerCycle")
         attrs.update(SIM_CAMERA)
+        # Bowl reports (spec §14.3): fitted bowl, grams per bowl, portions it can still feed
+        extra = [
+            (2.5, "event", {"cmd": "ATTR_PUSH_EVENT", "ts": ts, "barcode": "SIM", "bowlMode": "DOUBLE_BOWL"}),
+            (3.0, "event", {"cmd": "ATTR_PUSH_EVENT", "ts": ts, "leftRemainingGrain": 12, "rightRemainingGrain": 31}),
+            (3.5, "event", {"cmd": "ATTR_PUSH_EVENT", "ts": ts, "maxFeedable": 40, "leftMaxFeedable": 20,
+                            "rightMaxFeedable": 20}),
+            (4.0, "event", {"cmd": "ERROR_EVENT", "ts": ts, "errorCode": 1001, "triggerTime": ts,
+                            "isRecovery": False, "firmwareVersion": "1.1.39"}),
+            (4.5, "event", {"cmd": "MOTOR_CURRENT_EVENT", "ts": ts, "motorType": 378, "operation": "FEED_LEFT",
+                            "movementId": 1, "durationMs": 3000, "peakCurrentMa": 900, "avgCurrentMa": 600,
+                            "result": "STALL", "currentSamples": [500, 900]}),
+            (5.0, "event", {"cmd": "MOTOR_CURRENT_EVENT", "ts": ts, "motorType": 378, "operation": "FEED_RIGHT",
+                            "movementId": 2, "durationMs": 900, "peakCurrentMa": 300, "avgCurrentMa": 200,
+                            "result": "SUCCESS", "currentSamples": [200, 300]}),
+            (5.5, "event", {"cmd": "ERROR_EVENT", "ts": ts, "errorCode": 1001, "triggerTime": ts,
+                            "isRecovery": True, "firmwareVersion": "1.1.39"}),
+        ]
+        return [(0.0, "system", start)] + binding + [
+            (0.5, "ntp", {"cmd": "NTP", "ts": ts}),
+            (1.0, "event", attrs),
+            (1.5, "heart", {"cmd": "HEARTBEAT", "count": 1, "rssi": -50, "wifiType": 1, "ts": ts}),
+            (2.0, "event", {"cmd": "GET_FEEDING_PLAN_EVENT", "ts": ts, "msgId": uuid.uuid4().hex}),
+        ] + extra
     return binding + [
-        (0.0, "event", {"cmd": "DEVICE_START_EVENT", "ts": ts, "msgId": uuid.uuid4().hex, "success": True,
-                        "pid": model, "hardwareVersion": "1.0.0", "softwareVersion": "1.0.0"}),
+        (0.0, "event", start),
         (0.5, "ntp", {"cmd": "NTP", "ts": ts}),
         (1.0, "event", attrs),
         (1.5, "heart", {"cmd": "HEARTBEAT", "count": 1, "rssi": -50, "wifiType": 1, "ts": ts}),
@@ -247,6 +276,7 @@ async def run(args):
                 if model == "PLAF205" and cmd == "BINDING":
                     print("DEVICE -> BINDING reply %s" % (
                         "accepted (cameraId matches)" if body.get("code") == 0 and body.get("cameraId") == SIM_CAMERA_ID
+                        else "accepted, but its cameraId would replace the feeder's" if body.get("code") == 0 and body.get("cameraId")
                         else "would be REJECTED: code 0 and a cameraId are required"))
                     continue
                 if model == "PLAF205" and cmd == "FEEDING_PLAN_SERVICE":

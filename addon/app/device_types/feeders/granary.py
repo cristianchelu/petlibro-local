@@ -49,6 +49,21 @@ def is_plaf205(cfg: dict) -> bool:
     return cfg.get("wire_model") == "PLAF205"
 
 
+# bowlMode in the PLAF205's attribute report (DL_MQTT_POST_reportBowlTypeAttr).
+PLAF205_SINGLE_BOWL_MODES = ("SINGLE_BOWL", "SPECIAL_PET_SINGLE_BOWL", "NO_BOWL")
+
+
+def plaf205_dual(cfg: dict, state: dict) -> bool:
+    """Whether a Granary 2 Vision has two bowls: from the bowlMode it reports (DOUBLE_BOWL),
+    or before it has reported one, from the dual-bowl color picked in Edit Device."""
+    mode = state.get("bowlMode")
+    if mode == "DOUBLE_BOWL":
+        return True
+    if mode in PLAF205_SINGLE_BOWL_MODES:
+        return False
+    return str(cfg.get("variant") or "").endswith("d")
+
+
 def power_confirmed(cfg: dict) -> bool:
     """powerType is confirmed on the plain Granary (PLAF103) only. The camera
     Granary (PLAF203, serial AF03, handled as a Granary) sent 2, then 1, then 3

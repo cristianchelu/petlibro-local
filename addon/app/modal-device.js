@@ -251,8 +251,8 @@ function buildOverviewTab(device) {
     const lockOn     = !!device.disableHardwareButton;
     const volume     = device.volume ?? 50;
     const air        = isAirFeeder(device);
-    // Dual-bowl PLAF205 (the dual-bowl color picked in Edit Device): an amount per bowl.
-    const bowlFeed   = isPlaf205(device) && String(device.variant || "").endsWith("d");
+    // Dual-bowl PLAF205 (as it reports, or the dual-bowl color picked in Edit Device): an amount per bowl.
+    const bowlFeed   = isPlaf205Dual(device);
     const bowlOpts   = (id, label) => `
         <label style="white-space:nowrap;font-size:13px;color:var(--pl-subtext)" for="${id}">${label}</label>
         <select class="form-input" id="${id}" style="width:96px">
@@ -697,6 +697,11 @@ function buildFeederLogTab(device, entries) {
       line = `<span style="color:var(--pl-subtext)">${escHtml(fmtTime(e.ts))}</span> ${t(e.bowl ? "log.pet_ate_bowl" : "log.pet_ate", vars)}`;
     } else if (e.type === "unknown_eating") {
       line = `<span style="color:var(--pl-subtext)">${escHtml(fmtTime(e.ts))}</span> ${t("log.unknown_ate", {duration: escHtml(fmtDuration(e.duration_secs))})}`;
+    } else if (e.type === "device_error") {
+      line = `<span style="color:var(--pl-subtext)">${escHtml(fmtTime(e.ts))}</span> ${t(e.cleared ? "log.device_error_cleared" : "log.device_error", {code: escHtml(e.code)})}`;
+    } else if (e.type === "motor_fault") {
+      const what = e.operation && e.operation.startsWith("DOOR") ? "log.motor_door" : "log.motor_feed";
+      line = `<span style="color:var(--pl-warning)">${escHtml(fmtTime(e.ts))}</span> ${t(what, {result: t(e.result === "STALL" ? "log.motor_stall" : "log.motor_timeout")})}`;
     } else if (e.type === "polar_feed") {
       line = polarLogLine(e);
     } else if (e.type === "pet_seen") {
@@ -889,7 +894,7 @@ async function _wireAnimations(d) {
 
 // Dual-bowl Granary 2 Vision (PLAF205): a plan can set each bowl's amount.
 function _bowlPlans() {
-  return isPlaf205(_currentDevice) && String(_currentDevice?.variant || "").endsWith("d");
+  return isPlaf205Dual(_currentDevice);
 }
 
 // "Left 1 portion · Right 2 portions" for a per-bowl plan, "" otherwise.

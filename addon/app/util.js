@@ -197,6 +197,15 @@ function isPlaf205(device) {
   return device?.wire_model === "PLAF205";
 }
 
+// A Granary 2 Vision with two bowls: from the bowlMode it reports, or before it has, from the
+// dual-bowl color picked in Edit Device (mirrors granary.plaf205_dual).
+function isPlaf205Dual(device) {
+  if (!isPlaf205(device)) return false;
+  if (device.bowlMode === "DOUBLE_BOWL") return true;
+  if (["SINGLE_BOWL", "SPECIAL_PET_SINGLE_BOWL", "NO_BOWL"].includes(device.bowlMode)) return false;
+  return String(device.variant || "").endsWith("d");
+}
+
 function fmtPortions(n, gramsPerPortion, unit) {
   if (unit === "cup") return fmtCups(n);
   if (unit === "ml") return `${Math.round(n * FEED_ML_PER_PORTION * 10) / 10} ml`;

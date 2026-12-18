@@ -20,8 +20,10 @@ is only to tell it who is who. That part is played here:
 
 What this module keeps, in its own file because the vectors are large: a number for
 each pet (the feeder's pet id), the reference vectors per pet, recent sightings of pets
-the feeder did not know (with their vectors, so the owner can say who it was), and a
-hash of what each feeder was last sent and acknowledged.
+the feeder did not know (with their vectors, so the owner can say who it was), a hash of
+what each feeder was last sent and acknowledged, and each feeder's own camera id (from
+DEVICE_START_EVENT, sent back in the BINDING reply; kept out of the device settings so
+the API never shows or changes it).
 
 From a second read of the firmware: recognition, matching and the profile sync run without
 Petlibro's subscription, but the feeder only POSTS PET_RECOGNITION_EVENTS while its image
@@ -65,7 +67,7 @@ def _load() -> dict:
         except Exception:
             _LOGGER.exception("Could not read %s, starting empty", DATA_FILE)
             _data = {}
-        for key in ("ids", "refs", "unknown", "synced"):
+        for key in ("ids", "refs", "unknown", "synced", "camera_ids"):
             if not isinstance(_data.get(key), dict):
                 _data[key] = {}
     return _data
@@ -177,8 +179,24 @@ def set_synced(serial: str, digest: str) -> None:
 
 def forget_device(serial: str) -> None:
     data = _load()
-    if data["synced"].pop(serial, None) is not None or data["unknown"].pop(serial, None) is not None:
+    dropped = [data[k].pop(serial, None) for k in ("synced", "unknown", "camera_ids")]
+    if any(d is not None for d in dropped):
         _save()
+
+
+# ── The feeder's camera id ─────────────────────────────────────────────────
+
+def remember_camera_id(serial: str, camera_id) -> None:
+    if not isinstance(camera_id, str) or not camera_id.strip() or len(camera_id) > 63:
+        return
+    ids = _load()["camera_ids"]
+    if ids.get(serial) != camera_id:
+        ids[serial] = camera_id
+        _save()
+
+
+def camera_id(serial: str) -> str | None:
+    return _load()["camera_ids"].get(serial)
 
 
 # ── Sightings of pets the feeder did not know ──────────────────────────────

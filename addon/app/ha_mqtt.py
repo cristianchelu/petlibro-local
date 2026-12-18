@@ -156,6 +156,29 @@ def _granary_is_air(serial: str, cfg: dict) -> bool:
     return _granary.is_air({**cfg, "serial": serial})
 
 
+# Granary 2 Vision (PLAF205) bowl sensors, from its attribute reports (spec §14.3):
+# (entity key, state field, name, unit). One set for one bowl, one for two.
+PLAF205_BOWL_SENSORS = {
+    False: (("bowl_food", "remainingGrain", "Food in Bowl", "g"),
+            ("portions_left", "maxFeedable", "Portions Left", None)),
+    True:  (("left_bowl_food", "leftRemainingGrain", "Food in Left Bowl", "g"),
+            ("right_bowl_food", "rightRemainingGrain", "Food in Right Bowl", "g"),
+            ("left_portions_left", "leftMaxFeedable", "Left Bowl Portions Left", None),
+            ("right_portions_left", "rightMaxFeedable", "Right Bowl Portions Left", None)),
+}
+
+
+def _plaf205_bowl_sensors(serial: str, cfg: dict, state: dict):
+    """The bowl sensors for this device (empty unless it is a Granary 2 Vision), and the
+    ones of the other bowl count, to remove."""
+    from device_types.feeders import granary as _granary
+    full = {**cfg, "serial": serial}
+    if cfg.get("device_type") != "granary" or not _granary.is_plaf205(full):
+        return (), ()
+    dual = _granary.plaf205_dual(full, state)
+    return PLAF205_BOWL_SENSORS[dual], PLAF205_BOWL_SENSORS[not dual]
+
+
 def feed_result(data: dict, now: float) -> dict:
     """Summary of a finished GRAIN_OUTPUT_EVENT (GRAIN_END) for the Last Feed Result
     entity. Busy: refused because the feeder was already dispensing (nothing lost,
@@ -732,6 +755,15 @@ def _entity_configs(serial: str, cfg: dict, state: dict, extra_icon_names: list[
             "device_class": "timestamp",
         })))
 
+        for key, _field, name, unit in _plaf205_bowl_sensors(serial, cfg, state)[0]:
+            entities.append(("sensor", key, _e(serial, key, b, {
+                "name":         name,
+                "state_topic":  state_topic(serial, key),
+                "state_class":  "measurement",
+                **({"unit_of_measurement": unit, "device_class": "weight"} if unit
+                   else {"icon": "mdi:food-drumstick-outline"}),
+            })))
+
         entities.append(("sensor", "next_meal", _e(serial, "next_meal", b, {
             "name":         "Next Meal",
             "state_topic":  state_topic(serial, "next_meal"),
@@ -839,6 +871,9 @@ async def publish_discovery(client, serial: str, cfg: dict, state: dict, extra_i
         # added entity takes this ID; existing entities keep theirs.
         config = {**config, "default_entity_id": f"{component}.{_obj_id(serial, key)}"}
         await client.publish(topic, json.dumps(config), retain=True)
+    # A Granary 2 Vision whose bowl changed (one or two) drops the other set of bowl sensors
+    for key, *_ in _plaf205_bowl_sensors(serial, cfg, state)[1]:
+        await client.publish(_disc_topic("sensor", serial, key), "", retain=True)
     _LOGGER.info("Discovery: published %d entities for %s...", len(configs), serial[:6])
 
 
@@ -1475,6 +1510,10 @@ async def publish_state(client, serial: str, cfg: dict, state: dict, plans: list
     elif device_type == "granary":
         if "electricQuantity" in state:
             await client.publish(state_topic(serial, "battery"), str(state["electricQuantity"]), retain=True)
+        for key, field, _name, _unit in _plaf205_bowl_sensors(serial, cfg, state)[0]:
+            val = state.get(field)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                await client.publish(state_topic(serial, key), str(round(val, 1)), retain=True)
         if "powerType" in state and _granary_power_confirmed(serial, cfg):
             await client.publish(state_topic(serial, "on_ac_power"), "OFF" if state["powerType"] == 2 else "ON", retain=True)
 

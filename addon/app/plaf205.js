@@ -8,7 +8,7 @@ const _P205_ACTION_KEYS = { meal_call: "p205.meal_call", zero_scale: "p205.zero_
 const _P205_BOWL_KEYS = { SINGLE: "", LEFT: "overview.bowl_left", RIGHT: "overview.bowl_right" };
 
 function _plaf205Dual(device) {
-  return String(device.variant || "").endsWith("d");
+  return isPlaf205Dual(device);
 }
 
 function _plaf205LastText(last) {
@@ -19,6 +19,25 @@ function _plaf205LastText(last) {
   if (last.state === "ok") return t("p205.last_ok", { what, when });
   if (last.state === "failed") return t("p205.last_failed", { what, when, code: last.code ?? "?" });
   return t("p205.last_sent", { what, when });
+}
+
+// Food in the bowl(s) and portions left, as the feeder last reported them.
+function _plaf205Readings(p) {
+  const g = p.grams || {}, f = p.feedable || {};
+  const pick = (obj, fmt) => p.dual
+    ? (obj.left != null || obj.right != null
+      ? `${t("overview.bowl_left")} ${obj.left != null ? fmt(obj.left) : "—"} · ${t("overview.bowl_right")} ${obj.right != null ? fmt(obj.right) : "—"}`
+      : null)
+    : (obj.single != null ? fmt(obj.single) : null);
+  const grams = pick(g, n => `${Math.round(n)} g`);
+  const left = pick(f, n => String(n));
+  const modes = ["SINGLE_BOWL", "DOUBLE_BOWL", "SPECIAL_PET_SINGLE_BOWL", "NO_BOWL"];
+  const mode = !p.bowl_mode ? null : modes.includes(p.bowl_mode) ? t(`p205.bowl_mode_${p.bowl_mode.toLowerCase()}`) : p.bowl_mode;
+  const rows = [[t("p205.in_bowl"), grams], [t("p205.portions_left"), left], [t("p205.bowl_type"), mode]]
+    .filter(([, v]) => v);
+  if (!rows.length) return `<div class="form-hint" style="margin-bottom:10px">${t("p205.no_readings")}</div>`;
+  return `<div class="toggle-list" style="margin-bottom:10px">${rows.map(([k, v]) => `<div class="toggle-row">
+      <span class="toggle-label">${k}</span><span style="font-size:14px">${escHtml(v)}</span></div>`).join("")}</div>`;
 }
 
 function _plaf205Inner(device) {
@@ -34,7 +53,8 @@ function _plaf205Inner(device) {
   const select = (key, label, choices) => `<div class="toggle-row">
       <span class="toggle-label">${label}</span>
       <select class="form-input p205-select" data-key="${key}" style="width:auto" ${cam[key] == null ? "disabled" : ""}>
-        ${cam[key] == null ? `<option value="">${t("p205.not_reported")}</option>` : ""}
+        ${cam[key] == null ? `<option value="">${t("p205.not_reported")}</option>`
+          : choices.some(([v]) => v === cam[key]) ? "" : `<option value="" selected>${escHtml(cam[key])}</option>`}
         ${choices.map(([v, k]) => `<option value="${v}"${cam[key] === v ? " selected" : ""}>${t(k)}</option>`).join("")}
       </select>
     </div>`;
@@ -43,6 +63,7 @@ function _plaf205Inner(device) {
        <button class="btn-secondary p205-zero" data-bowl="RIGHT" style="flex:1">${t("p205.zero_scale")} · ${t("overview.bowl_right")}</button>`
     : `<button class="btn-secondary p205-zero" data-bowl="SINGLE" style="flex:1">${t("p205.zero_scale")}</button>`;
   return `
+    ${_plaf205Readings(p)}
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="btn-secondary" id="p205-meal-call" style="flex:1">${t("p205.meal_call")}</button>
       <button class="btn-secondary" id="p205-reboot" style="flex:1">${t("p205.reboot")}</button>

@@ -664,6 +664,10 @@ def _wire_plans(plans: list, serial: str | None = None) -> list:
     import time as _t
     now_ms = _t.time() * 1000
     plaf205 = serial is not None and _is_plaf205(serial)
+    if plaf205:
+        from device_types.feeders import granary as _granary
+        import storage as _storage
+        dual = _granary.plaf205_dual(_storage.get_devices().get(serial, {}), _state.get(serial, {}))
     out = []
     for p in plans:
         if not p.get("_enabled", True):
@@ -672,7 +676,7 @@ def _wire_plans(plans: list, serial: str | None = None) -> list:
         if isinstance(q.get("skipEndTime"), (int, float)) and q["skipEndTime"] <= now_ms:
             q.pop("skipEndTime")
         if plaf205:
-            q = _plaf205_wire_plan(q, now_ms)
+            q = _plaf205_wire_plan(q, now_ms, dual)
         else:
             q.pop("leftGrainNum", None)
             q.pop("rightGrainNum", None)
@@ -718,7 +722,7 @@ def _plaf205_skip_days(plan: dict, skip_end_ms: float, now_ms: float) -> list[st
     return out[:14]
 
 
-def _plaf205_wire_plan(q: dict, now_ms: float) -> dict:
+def _plaf205_wire_plan(q: dict, now_ms: float, dual: bool = True) -> dict:
     """One plan in the shape the PLAF205 firmware parses (af205.bin, parse_single_plan;
     never captured). grainNum is required there, next to optional leftGrainNum and
     rightGrainNum, and how the feeder combines the three is not known: a per-bowl plan
@@ -726,9 +730,10 @@ def _plaf205_wire_plan(q: dict, now_ms: float) -> dict:
     one that only reads grainNum feeds nothing (visible in the log), rather than twice.
     It has no skipEndTime: a skip goes out as the dates of the skipped runs (skipDay).
     Times and dates stay in UTC like every other plan the app sends; whether the PLAF205
-    reads them as UTC is not confirmed."""
+    reads them as UTC is not confirmed. On a feeder that now reports one bowl, a per-bowl
+    plan goes out as its total (grainNum), which is what the app shows for it."""
     q = dict(q)
-    bowls = _plan_bowls(q)
+    bowls = _plan_bowls(q) if dual else None
     if bowls:
         q["grainNum"], q["leftGrainNum"], q["rightGrainNum"] = 0, bowls[0], bowls[1]
     else:
@@ -767,7 +772,9 @@ async def send_feeding_plans(serial: str, plans: list) -> bool:
     if _storage.schedules_paused(serial):
         plans = []
     clean = _wire_plans(plans, serial)
-    msg_id = f"{serial}_{int(time.time())}"
+    # Milliseconds for the PLAF205, whose ack is matched by msgId alone (_plan_msg_ack_received),
+    # so two pushes in the same second can't share one.
+    msg_id = f"{serial}_{int(time.time() * 1000)}" if _is_plaf205(serial) else f"{serial}_{int(time.time())}"
     payload = json.dumps({
         "cmd":    "FEEDING_PLAN_SERVICE",
         "ts":     int(time.time() * 1000),
@@ -1179,7 +1186,8 @@ def _plan_msg_ack_received(serial: str, msg_id) -> None:
 _PROTO_FIELDS     = frozenset({"cmd", "msgId", "code", "ts"})
 _SENSITIVE_FIELDS = frozenset({"wifiSsid", "wifiPassword", "audioUrl", "cameraAuthInfo"})
 # Extra names only the debug capture redacts, matched case-insensitively at any depth
-_REDACT_EXTRA_KEYS = frozenset({"ssid", "password", "pwd", "psk", "wifipwd", "bssid", "mac"})
+_REDACT_EXTRA_KEYS = frozenset({"ssid", "password", "pwd", "psk", "wifipwd", "bssid", "mac",
+                                "cameraid", "memberid", "barcode"})  # PLAF205 start event and BINDING
 
 # "Due"/level-style alerts stay true for days until the user acts on them, so
 # a fresh "new" edge can reappear after any add-on restart (_alert_sent is
@@ -2248,6 +2256,7 @@ PLAF205_ACTIONS = {
 PLAF205_BOWLS = ("SINGLE", "LEFT", "RIGHT")
 _PLAF205_ACTION_CMDS = frozenset(a["cmd"] for a in PLAF205_ACTIONS.values())
 _plaf205_last: dict[str, dict] = {}   # serial -> {action, bowl, msg_id, ts, state, code}
+_plaf205_last_error: dict[str, tuple] = {}   # serial -> (errorCode, cleared, logged at)
 
 # Camera settings, sent as ATTR_SET_SERVICE. The firmware applies them in groups (one stored
 # parameter each), and it is not known whether a missing field keeps its value or falls back
@@ -2342,7 +2351,21 @@ def _plaf205_view(serial: str) -> dict:
     """What the device modal shows for the Granary 2 Vision's actions and camera settings."""
     if serial not in _devices or not _is_plaf205(serial):
         return {}
-    return {"plaf205": {"last_action": _plaf205_last.get(serial), "camera": _plaf205_camera_state(serial)}}
+    from device_types.feeders import granary as _granary
+    state = _state.get(serial, {})
+    num = lambda k: state[k] if isinstance(state.get(k), (int, float)) and not isinstance(state.get(k), bool) else None
+    return {"plaf205": {
+        "last_action": _plaf205_last.get(serial),
+        "camera": _plaf205_camera_state(serial),
+        # From the feeder's attribute reports (spec §14.3): grams in the bowl(s), the portions
+        # it can still feed, and the bowl it has fitted. Missing until the feeder reports them.
+        "dual": _granary.plaf205_dual(_storage_cfg(serial), state),
+        "bowl_mode": state.get("bowlMode") if isinstance(state.get("bowlMode"), str) else None,
+        "grams": {k: num(f) for k, f in (("single", "remainingGrain"), ("left", "leftRemainingGrain"),
+                                          ("right", "rightRemainingGrain"))},
+        "feedable": {k: num(f) for k, f in (("single", "maxFeedable"), ("left", "leftMaxFeedable"),
+                                             ("right", "rightMaxFeedable"))},
+    }}
 
 
 def _vision_benefits_payload(on: bool) -> dict:
@@ -2758,7 +2781,7 @@ def _handle_message(serial: str, topic_str: str, raw: str):
         if code == 0:
             if "plans" in data:
                 _plan_ack_received(serial, plans)
-            else:
+            elif _is_plaf205(serial):
                 _plan_msg_ack_received(serial, data.get("msgId"))
         _mark_online(serial)
         asyncio.ensure_future(_check_and_fire_alerts(serial))
@@ -2869,6 +2892,20 @@ def _handle_message(serial: str, topic_str: str, raw: str):
         asyncio.ensure_future(_publish_ha_state(serial))
         return
 
+    if cmd == "MOTOR_CURRENT_EVENT" and _is_plaf205(serial):
+        # One per motor movement (spec §14.3): motorType 378 feed / 370 door, operation,
+        # result SUCCESS / TIMEOUT / RETRY / STALL, and the current it drew. Only a movement
+        # that failed is logged: a stalled or timed-out feed is likely a food jam.
+        result = data.get("result")
+        if result in ("STALL", "TIMEOUT"):
+            import storage as _storage
+            op = data.get("operation") if isinstance(data.get("operation"), str) else ""
+            _LOGGER.info("MOTOR_CURRENT_EVENT from %s...: %s %s (motor %s, peak %s mA)", serial[:6],
+                         op, result, data.get("motorType"), data.get("peakCurrentMa"))
+            _storage.log_feeder_event(serial, "motor_fault", extra={"operation": op[:16], "result": result})
+        _mark_online(serial)
+        return
+
     if cmd == "ERROR_EVENT":
         # New cmd, first seen 2026-09-04 (issue #7, a jammed food door). Real
         # capture confirmed errorCode 2032 fires when a pet blocks the door
@@ -2883,6 +2920,18 @@ def _handle_message(serial: str, topic_str: str, raw: str):
             _LOGGER.info("ERROR_EVENT from %s...: errorCode=%s", serial[:6], error_code)
         if error_code == 2032:
             _state.setdefault(serial, {})["_door_jam_pending"] = True
+        if (_is_plaf205(serial) and isinstance(error_code, int) and not isinstance(error_code, bool)
+                and error_code != 2048):
+            # The PLAF205 reports when an error clears too (isRecovery, spec §14.3). What
+            # its codes mean is not known, so the code is logged as it is. 2048 is left out
+            # like above, and a repeat of the same report within 10 minutes is not logged again.
+            import storage as _storage
+            import time as _time
+            cleared = data.get("isRecovery") is True
+            last = _plaf205_last_error.get(serial)
+            if not last or last[:2] != (error_code, cleared) or _time.time() - last[2] > 600:
+                _plaf205_last_error[serial] = (error_code, cleared, _time.time())
+                _storage.log_feeder_event(serial, "device_error", extra={"code": error_code, "cleared": cleared})
         _mark_online(serial)
         asyncio.ensure_future(_check_and_fire_alerts(serial))
         return
@@ -2971,6 +3020,10 @@ def _handle_message(serial: str, topic_str: str, raw: str):
             # otherwise it'd stay stuck on whatever discovery last published
             # at add-on startup even though the sensors themselves update fine.
             asyncio.ensure_future(republish_ha_discovery(serial))
+        if _is_plaf205(serial):
+            # Its camera id, for the BINDING reply (see _ack_binding). Not kept in the state.
+            import pet_vision as _pv
+            _pv.remember_camera_id(serial, data.get("cameraId"))
         asyncio.ensure_future(_ack_device_start(serial, topic_str, data))
         _mark_online(serial)
         asyncio.ensure_future(_check_and_fire_alerts(serial))
@@ -3013,6 +3066,9 @@ def _handle_message(serial: str, topic_str: str, raw: str):
             mod       = _device_types.get(device_type) if device_type else None
             old_state = dict(_state.get(serial, {}))
             _state.setdefault(serial, {}).update(partial)
+            if "bowlMode" in partial and partial["bowlMode"] != old_state.get("bowlMode") and _is_plaf205(serial):
+                # The Granary 2 Vision's bowl sensors follow its bowl (one or two)
+                asyncio.ensure_future(republish_ha_discovery(serial))
             if mod:
                 try:
                     import storage as _storage
@@ -3474,10 +3530,11 @@ async def _handle_fountain_drink(serial: str, data: dict) -> None:
 async def _ack_binding(serial: str, system_topic: str, data: dict) -> None:
     """The cloud's BINDING reply. The PLAF205 firmware (af205.bin, DL_MQTT_REC_recBindingState)
     takes a BINDING with code 0 as "bound" only when it also carries a non-empty cameraId,
-    which it saves over its own stored camera id when they differ (and bindId, its binding
-    count, when present). So the feeder's own cameraId and bindId are sent back, never made
-    up; with no cameraId in its message the reply is the plain one, which the PLAF203 is
-    reported to accept and which leaves an already-bound PLAF205 as it is."""
+    which it saves over its own stored camera id when they differ. Its own BINDING (memberId,
+    pid, mac, versions, barcode, bowlMode) has no cameraId; its DEVICE_START_EVENT has, so the
+    one from the last start event is sent back and nothing changes on the feeder. One is never
+    made up: with none known (or on other models) the reply is the plain one, which the PLAF203
+    is reported to accept and which leaves an already-bound PLAF205 as it is."""
     import time as _time
     if _client_ref is None:
         return
@@ -3487,16 +3544,19 @@ async def _ack_binding(serial: str, system_topic: str, data: dict) -> None:
         "msgId": data.get("msgId", ""),
         "code":  0,
     }
-    camera_id = data.get("cameraId")
-    if isinstance(camera_id, str) and camera_id.strip():
-        reply["cameraId"] = camera_id
-        if isinstance(data.get("bindId"), int) and not isinstance(data.get("bindId"), bool):
-            reply["bindId"] = data["bindId"]
+    if _is_plaf205(serial):
+        import pet_vision as _pv
+        camera_id = _pv.camera_id(serial)
+        if camera_id:
+            reply["cameraId"] = camera_id
+        else:
+            _LOGGER.warning("BINDING from %s... before its camera id is known (no DEVICE_START_EVENT seen yet): "
+                            "plain reply sent, which an unbound Granary 2 Vision ignores", serial[:6])
     ack = json.dumps(reply)
     try:
         await _client_ref.publish(system_topic.replace("/post", "/sub"), ack)
         _LOGGER.info("BINDING acked for %s...%s", serial[:6],
-                     " (its camera id echoed)" if "cameraId" in reply else "")
+                     " (with its camera id)" if "cameraId" in reply else "")
     except Exception:
         _LOGGER.exception("BINDING ack failed for %s...", serial[:6])
 
