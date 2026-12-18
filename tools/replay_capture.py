@@ -24,8 +24,11 @@ This talks to the broker you point it at, never to the PetLibro cloud. Requires 
 import argparse
 import asyncio
 import json
+import math
+import random
 import re
 import time
+import urllib.request
 import uuid
 
 _TOPIC = re.compile(r"^dl/([^/]+)/([^/]+)/device/([^/]+)/(post|sub)$")
@@ -50,6 +53,23 @@ def _built_in(model):
         (1.5, "heart", {"cmd": "HEARTBEAT", "count": 1, "rssi": -50, "wifiType": 1, "ts": ts}),
         (2.0, "event", {"cmd": "GET_FEEDING_PLAN_EVENT", "ts": ts, "msgId": uuid.uuid4().hex}),
     ]
+
+
+def _fake_embedding(seed):
+    """A made-up 512-float unit vector (PLAF205 pet recognition), the same for the same seed."""
+    rnd = random.Random(seed)
+    v = [rnd.uniform(-1, 1) for _ in range(512)]
+    norm = math.sqrt(sum(x * x for x in v))
+    return [round(x / norm, 6) for x in v]
+
+
+def _download_ok(url):
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status == 200 and r.read(3) == b"\xff\xd8\xff"
+    except Exception as exc:
+        print("DEVICE -> could not download %s: %s" % (url, exc))
+        return False
 
 
 def _rewrite(messages, serial, model):
@@ -135,6 +155,68 @@ async def run(args):
                 print("DEVICE -> %s  %s" % (topic.split("/device/")[-1], payload[:300]))
             await asyncio.sleep(args.listen)
 
+        known_pets = []   # ids from the last PET_PROFILE_SERVICE (PLAF205)
+        benefits = {"key": "", "windows": [], "images": 0}   # PLAF205 benefits, factory state
+
+        def image_on():
+            w = benefits["windows"][0] if benefits["windows"] else {}
+            return bool(w.get("start")) and (w.get("imagesLimit") or 0) > benefits["images"]
+
+        async def report_benefits():
+            base = "dl/%s/%s/device/" % (model, serial)
+            body = {"cmd": "DEVICE_BENEFITS_EVENT", "ts": _now_ms(), "msgId": uuid.uuid4().hex,
+                    "currentImageUploadsCnt": benefits["images"], "currentVideoUploadsCnt": 0, "benefitsType": benefits.get("type", ""),
+                    "timeWindows": [dict(w, isAllDay=1 if w.get("isAllDay") else 0) for w in benefits["windows"] if w.get("start")]}
+            await client.publish(base + "event/post", json.dumps(body), qos=1)
+
+        async def benefits_loop():
+            # Like the feeder: on connect, then every 10 s while it has no time window.
+            await report_benefits()
+            while True:
+                await asyncio.sleep(10)
+                if not (benefits["windows"] and benefits["windows"][0].get("start")):
+                    await report_benefits()
+
+        async def eat():
+            # PLAF205 with image benefits on: a meal of the first known pet every --eat-every seconds.
+            base = "dl/%s/%s/device/" % (model, serial)
+            while True:
+                await asyncio.sleep(args.eat_every)
+                if not image_on():
+                    print("DEVICE -> a pet ate, but image benefits are off: nothing reported")
+                    continue
+                session, pet = uuid.uuid4().hex[:8], (known_pets[0] if known_pets else None)
+                for kind in ("start_eating", "end_eating"):
+                    benefits["images"] += 1
+                    item = {"id": "%d_1.jpg" % _now_ms(), "position": "left", "type": kind}
+                    if pet:
+                        item["petId"] = pet
+                    body = {"cmd": "PET_EATING_RECOGNITION_EVENTS", "ts": _now_ms(), "msgId": uuid.uuid4().hex,
+                            "sessionId": session, "bowlMode": 1, "pets": [item], "fullId": "%d_full.jpg" % _now_ms()}
+                    await client.publish(base + "event/post", json.dumps(body), qos=1)
+                    print("DEVICE -> %s (pet %s, session %s)" % (kind, pet, session))
+                    if kind == "start_eating":
+                        await asyncio.sleep(args.eat_secs)
+
+        async def recognize():
+            # PLAF205: report a detection every --recognize seconds, alternating between the
+            # first known pet and a pet the feeder does not know (no petId).
+            n = 0
+            base = "dl/%s/%s/device/" % (model, serial)
+            while True:
+                await asyncio.sleep(args.recognize)
+                n += 1
+                item = {"id": uuid.uuid4().hex, "type": "cat", "detScore": 80 + n % 15, "reidScore": 70,
+                        "coordinate": [100, 120, 500, 700], "embedding": _fake_embedding("unknown%d" % n)}
+                if known_pets and n % 2 == 0:
+                    item["petId"] = known_pets[0]
+                    item["embedding"] = _fake_embedding("pet%s" % known_pets[0])
+                body = {"cmd": "PET_RECOGNITION_EVENTS", "ts": _now_ms(), "msgId": uuid.uuid4().hex,
+                        "fullId": uuid.uuid4().hex, "imageType": 1, "isRecording": False,
+                        "enableFillLight": False, "pets": [item]}
+                await client.publish(base + "event/post", json.dumps(body), qos=1)
+                print("DEVICE -> recognised %s" % ("pet %s" % item["petId"] if "petId" in item else "an unknown pet"))
+
         async def receive():
             async for msg in client.messages:
                 text = msg.payload.decode("utf-8", "replace")
@@ -144,6 +226,43 @@ async def run(args):
                 try:
                     body = json.loads(text)
                 except ValueError:
+                    continue
+                base = "dl/%s/%s/device/" % (model, serial)
+                if body.get("cmd") == "DEVICE_BENEFITS_EVENT":
+                    # No reply, like the feeder. A new key resets the counters.
+                    if body.get("key") is not None and body["key"] != benefits["key"]:
+                        benefits["key"], benefits["images"] = body["key"], 0
+                    if isinstance(body.get("timeWindows"), list):
+                        benefits["windows"] = body["timeWindows"]
+                    benefits["type"] = body.get("benefitsType", "")
+                    print("DEVICE -> benefits set: images %s" % ("on" if image_on() else "off"))
+                    await report_benefits()
+                    continue
+                if body.get("cmd") == "PET_PROFILE_SERVICE":
+                    pets = body.get("pets") or []
+                    known_pets[:] = [p.get("id") for p in pets]
+                    ack = {"cmd": "PET_PROFILE_SERVICE", "ts": _now_ms(), "msgId": body.get("msgId"), "code": 0}
+                    await client.publish(base + "service/post", json.dumps(ack), qos=1)
+                    print("DEVICE -> stored %d pet(s): %s" % (len(pets), ", ".join(
+                        "%s=%s (%d vectors)" % (p.get("id"), p.get("name"), len(p.get("embeddings") or [])) for p in pets)))
+                    continue
+                if body.get("cmd") == "EMBEDDING_RECALC_SERVICE":
+                    ack = {"cmd": "EMBEDDING_RECALC_SERVICE", "ts": _now_ms(), "msgId": body.get("msgId"),
+                           "code": args.refuse_photos}
+                    await client.publish(base + "service/post", json.dumps(ack), qos=1)
+                    if args.refuse_photos:
+                        print("DEVICE -> refused the photo request (code %d)" % args.refuse_photos)
+                        continue
+                    for photo in body.get("photos") or []:
+                        ok = await asyncio.get_running_loop().run_in_executor(None, _download_ok, photo.get("fullUrl"))
+                        result = {"cmd": "EMBEDDING_RECALC_RESULT_EVENT", "ts": _now_ms(), "msgId": uuid.uuid4().hex,
+                                  "cropId": photo.get("cropId"), "fullId": photo.get("fullId"),
+                                  "petId": photo.get("petId"), "recModelVersion": photo.get("recModelVersion"),
+                                  "code": 0 if ok else 1}
+                        if ok:
+                            result["embedding"] = _fake_embedding("pet%s" % photo.get("petId"))
+                        await client.publish(base + "event/post", json.dumps(result), qos=1)
+                        print("DEVICE -> embedding for pet %s: %s" % (photo.get("petId"), "ok" if ok else "failed"))
                     continue
                 if body.get("cmd") == "MANUAL_FEEDING_SERVICE":
                     base = "dl/%s/%s/device/" % (model, serial)
@@ -162,8 +281,15 @@ async def run(args):
 
         publisher = asyncio.ensure_future(publish())
         receiver = asyncio.ensure_future(receive())
+        extras = [asyncio.ensure_future(recognize())] if args.recognize > 0 else []
+        if model == "PLAF205":
+            extras.append(asyncio.ensure_future(benefits_loop()))
+            if args.eat_every > 0:
+                extras.append(asyncio.ensure_future(eat()))
         await publisher
         receiver.cancel()
+        for task in extras:
+            task.cancel()
 
 
 def main():
@@ -179,7 +305,17 @@ def main():
     ap.add_argument("--speed", type=float, default=1.0, help="timing factor for --proxy-log (0 = no delays)")
     ap.add_argument("--listen", type=float, default=30.0, help="seconds to keep listening after the replay")
     ap.add_argument("--simulate-feeder", action="store_true",
-                    help="answer MANUAL_FEEDING_SERVICE like the real feeders do (acknowledgement, then GRAIN_START and GRAIN_END)")
+                    help="answer MANUAL_FEEDING_SERVICE like the real feeders do (acknowledgement, then GRAIN_START and GRAIN_END); "
+                    "for a PLAF205 also PET_PROFILE_SERVICE and EMBEDDING_RECALC_SERVICE (downloads the photo, "
+                    "answers with a made-up vector)")
+    ap.add_argument("--recognize", type=float, default=0,
+                    help="PLAF205: send a PET_RECOGNITION_EVENTS every this many seconds (0 = never)")
+    ap.add_argument("--eat-every", type=float, default=0,
+                    help="PLAF205: a meal (PET_EATING_RECOGNITION_EVENTS start and end) every this many seconds, "
+                    "reported only while image benefits are on (0 = never)")
+    ap.add_argument("--eat-secs", type=float, default=35, help="PLAF205: how long each simulated meal lasts")
+    ap.add_argument("--refuse-photos", type=int, default=0, metavar="CODE",
+                    help="PLAF205: answer EMBEDDING_RECALC_SERVICE with this code (-1, -2 or -3) instead of 0")
     args = ap.parse_args()
     try:
         asyncio.run(run(args))

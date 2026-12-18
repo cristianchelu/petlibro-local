@@ -309,6 +309,7 @@ async def handle_api_device_post(request):
         asyncio.ensure_future(devices.republish_ha_discovery(serial))
         if "pet_ids" in data:
             devices.schedule_ha_pets_publish()   # pet sensors depend on linked devices
+            devices.vision_changed()             # so does a Granary 2 Vision's pet table
         return web.json_response(device)
     except polar_control.PolarError as exc:
         return web.Response(status=400, text=str(exc))
@@ -398,6 +399,8 @@ async def handle_api_device_delete(request):
     await devices.retract_ha_discovery(serial, deleted_cfg, deleted_state)
     storage.delete_device(serial)
     devices.unregister_device(serial)
+    import pet_vision
+    pet_vision.forget_device(serial)
     devices.schedule_ha_pets_publish()
 
     if remove_creds and mqtt_user:
@@ -604,6 +607,7 @@ async def handle_api_pet_post(request):
         data = await request.json()
         pet = storage.save_pet(pet_id, data)
         devices.schedule_ha_pets_publish()
+        devices.vision_changed()   # a Granary 2 Vision knows its pets by name too
         return web.json_response(pet)
     except Exception:
         _LOGGER.exception("Failed to update pet %s", pet_id)
@@ -614,6 +618,9 @@ async def handle_api_pet_delete(request):
     pet_id = request.match_info["pet_id"]
     storage.delete_pet(pet_id)
     await devices.retract_ha_pet(pet_id)
+    import pet_vision
+    pet_vision.clear_refs(pet_id)
+    devices.vision_changed()
     return web.json_response({"status": "ok"})
 
 
@@ -960,6 +967,82 @@ async def handle_api_pet_image_upload(request):
         return web.Response(status=400, text="Upload failed")
 
 
+def _jpeg_size(path: str) -> tuple[int, int] | None:
+    """Width and height from a baseline or progressive JPEG's SOF marker, without Pillow."""
+    import struct
+    with open(path, "rb") as f:
+        if f.read(2) != b"\xff\xd8":
+            return None
+        while True:
+            byte = f.read(1)
+            while byte and byte != b"\xff":
+                byte = f.read(1)
+            while byte == b"\xff":
+                byte = f.read(1)
+            if not byte:
+                return None
+            marker = byte[0]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            length_bytes = f.read(2)
+            if len(length_bytes) < 2:
+                return None
+            length = struct.unpack(">H", length_bytes)[0]
+            if length < 2:
+                return None   # malformed; seeking back would loop
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                body = f.read(5)
+                if len(body) < 5:
+                    return None
+                height, width = struct.unpack(">HH", body[1:5])
+                return (width, height) if width and height else None
+            f.seek(length - 2, 1)
+
+
+async def handle_api_vision_photo(request):
+    """Granary 2 Vision (EXPERIMENTAL): a photo of a pet, already turned into a JPEG by the
+    browser, that the feeder downloads to compute a reference vector from. Saved under
+    /data/images as vision_<random>.jpg (served without sign-in, like the pet photos,
+    because the feeder fetches it) and removed once the feeder answered or gave up."""
+    serial = request.match_info["serial"]
+    if not _SAFE_ID_RE.match(serial):
+        return web.Response(status=400, text="Bad request")
+    path = None
+    try:
+        reader = await request.multipart()
+        pet_id, saved = "", False
+        name = f"vision_{uuid.uuid4().hex}"
+        path = f"/data/images/{name}.jpg"
+        while True:
+            field = await reader.next()
+            if field is None:
+                break
+            if field.name == "pet_id":
+                pet_id = (await field.text()).strip()
+            elif field.name == "image":
+                os.makedirs("/data/images", exist_ok=True)
+                if not await _save_upload(field, path, _MAX_IMAGE_BYTES):
+                    return web.Response(status=413, text="Image too large")
+                saved = True
+        if not saved or not _SAFE_ID_RE.match(pet_id):
+            return web.Response(status=400, text="pet_id and image are required")
+        size = _jpeg_size(path)
+        if size is None:
+            os.remove(path)
+            return web.Response(status=400, text="The photo must be a JPEG")
+        await devices.vision_learn_photo(serial, pet_id, name, *size)
+        path = None   # the feeder downloads it now; removed when it answers or times out
+        return web.json_response({"status": "ok", "width": size[0], "height": size[1]})
+    except RuntimeError as exc:
+        return web.Response(status=400, text=str(exc))
+    except Exception:
+        _LOGGER.exception("Vision photo failed for %s...", serial[:6])
+        return web.Response(status=400, text="Upload failed")
+    finally:
+        if path and os.path.exists(path):
+            os.remove(path)
+
+
 async def handle_api_feeding_plans_get(request):
     serial = request.match_info["serial"]
     try:
@@ -1143,6 +1226,7 @@ def main():
     app.router.add_post("/api/devices/{serial}/feeding-plans", handle_api_feeding_plans_post)
     app.router.add_post("/api/devices/{serial}/schedules-paused", handle_api_schedules_paused)
     app.router.add_post("/api/devices/{serial}/image",         handle_api_device_image_upload)
+    app.router.add_post("/api/devices/{serial}/vision-photo",  handle_api_vision_photo)
     app.router.add_post("/api/devices/{serial}/push-audio",    handle_api_device_push_audio)
 
     app.router.add_get("/api/audio",                     handle_api_audio_list)

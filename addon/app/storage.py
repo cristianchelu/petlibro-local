@@ -68,6 +68,7 @@ ALLOWED_DEVICE_FIELDS = {
     "polar_duration_unit", "polar_serve_duration",
     "ha_feed_portions",
     "wire_model",
+    "vision_benefits",
 }
 
 ALLOWED_PET_FIELDS = {

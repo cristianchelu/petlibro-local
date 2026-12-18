@@ -300,7 +300,8 @@ function buildOverviewTab(device) {
     ${air ? "" : `<div class="form-row" style="margin-top:8px">
       <label class="form-label">${t("overview.volume")}</label>
       <input class="form-input" id="feeder-granary-volume" type="number" min="0" max="100" value="${volume}">
-    </div>`}`;
+    </div>`}
+    ${isPlaf205(device) ? buildVisionSection(device) : ""}`;
   }
 
   return `<div class="detail-stats">
@@ -688,10 +689,18 @@ function buildFeederLogTab(device, entries) {
         : "log.food_dispensed"; // older entries logged before this distinction existed
       line = `<span style="color:var(--pl-subtext)">${escHtml(fmtTime(e.ts))}</span> ${t(key, {portions: escHtml(portions)})}`;
     } else if (e.type === "pet_eating") {
-      const who = petName ? escHtml(petName) : t("pet.unnamed");
-      line = `<span style="color:var(--pl-subtext)">${escHtml(fmtTime(e.ts))}</span> ${t("log.pet_ate", {name: who, duration: escHtml(fmtDuration(e.duration_secs))})}`;
+      // A camera meal (Granary 2 Vision) names its pet; an RFID visit uses the feeder's one pet.
+      const tagged = e.pet_id ? (device.pets || []).find(p => p.id === e.pet_id)?.name : null;
+      const who = escHtml(tagged || petName || t("pet.unnamed"));
+      const vars = {name: who, duration: escHtml(fmtDuration(e.duration_secs)), bowl: e.bowl ? t(`log.bowl_${e.bowl}`) : ""};
+      line = `<span style="color:var(--pl-subtext)">${escHtml(fmtTime(e.ts))}</span> ${t(e.bowl ? "log.pet_ate_bowl" : "log.pet_ate", vars)}`;
+    } else if (e.type === "unknown_eating") {
+      line = `<span style="color:var(--pl-subtext)">${escHtml(fmtTime(e.ts))}</span> ${t("log.unknown_ate", {duration: escHtml(fmtDuration(e.duration_secs))})}`;
     } else if (e.type === "polar_feed") {
       line = polarLogLine(e);
+    } else if (e.type === "pet_seen") {
+      const seen = (device.pets || []).find(p => p.id === e.pet_id);
+      line = `<span style="color:var(--pl-subtext)">${escHtml(fmtTime(e.ts))}</span> ${t("log.pet_seen", {name: escHtml(seen?.name || t("pet.unnamed"))})}`;
     } else if (e.type === "door_open") {
       line = `<span style="color:var(--pl-subtext)">${escHtml(fmtTime(e.ts))}</span> ${t("log.door_open", {duration: escHtml(fmtDuration(e.duration_secs))})}`;
     } else {
@@ -1426,6 +1435,7 @@ function wireDeviceTabHandlers(tabName) {
         setTimeout(() => { feedNow.textContent = t("overview.feed_now"); feedNow.disabled = false; }, 2000);
       };
     }
+    if (document.getElementById("vision-section")) wireVisionSection(d);
     const feedBowls = document.getElementById("btn-feed-bowls");
     if (feedBowls) {
       feedBowls.onclick = async () => {

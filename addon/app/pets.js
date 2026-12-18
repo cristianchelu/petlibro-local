@@ -146,6 +146,8 @@ function openPetModal(pet) {
         let desc;
         if (e.type === "pet_eating") {
           desc = e.duration_secs ? `Ate for ${escHtml(fmtDuration(e.duration_secs))}` : "Ate";
+        } else if (e.type === "pet_seen") {
+          desc = "Seen by the camera";
         } else if (e.type === "pet_drinking") {
           desc = e.duration_secs ? `Drank for ${escHtml(fmtDuration(e.duration_secs))}` : "Drank";
         } else if (e.type === "pet_litter") {

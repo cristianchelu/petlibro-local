@@ -291,6 +291,8 @@ def _mark_online(serial: str):
                 # skip or repeat a meal. A blind push here could not tell.
                 # The Polar is left out too: its own plans run off its own clock and this
                 # app cannot see them to tell whether a jump would skip one.
+                # A Granary 2 Vision gets its pet table if it changed while it was away.
+                asyncio.ensure_future(vision_maybe_sync(serial))
                 if device_type not in ("one_rfid", "granary", "polar") and _last_seen[serial] - _last_reconnect_push.get(serial, 0.0) >= RECONNECT_PUSH_COOLDOWN_SECS:
                     _last_reconnect_push[serial] = _last_seen[serial]
                     asyncio.ensure_future(_push_ntp_sync(serial, device_type))
@@ -317,6 +319,7 @@ def unregister_device(serial: str):
     _polar_rt.pop(serial, None)
     _wire_model.pop(serial, None)
     _wcap.pop(serial, None)
+    _vision_rt.pop(serial, None)
     if _reconnect_event:
         _reconnect_event.set()
 
@@ -328,7 +331,7 @@ def get_device_state(serial: str) -> dict:
 def get_all_states() -> dict:
     return {
         serial: {**_state.get(serial, {}), "online": _online.get(serial, False),
-                 "clock_offset_secs": _clock_offset.get(serial), **_polar_view(serial)}
+                 "clock_offset_secs": _clock_offset.get(serial), **_polar_view(serial), **_vision_view(serial)}
         for serial in _devices
     }
 
@@ -1851,6 +1854,21 @@ async def handle_ha_command(serial: str, cmd: dict):
         bowls = cmd["_feed_bowls"] if isinstance(cmd["_feed_bowls"], dict) else {}
         if not await send_bowl_feed(serial, bowls.get("left", 0), bowls.get("right", 0)):
             raise RuntimeError("per-bowl feed was not sent")
+    elif "_vision_assign" in cmd:
+        a = cmd["_vision_assign"] if isinstance(cmd["_vision_assign"], dict) else {}
+        await vision_assign_sighting(serial, str(a.get("key", "")), str(a.get("pet_id", "")))
+    elif "_vision_clear" in cmd:
+        pet_id = str(cmd["_vision_clear"])
+        if pet_id not in dict(_vision_pets(serial)):
+            raise RuntimeError("that pet is not linked to this feeder")
+        vision_clear_pet(pet_id)
+    elif "_vision_benefits" in cmd:
+        await vision_set_benefits(serial, bool(cmd["_vision_benefits"]))
+    elif cmd.get("_vision_sync"):
+        if not _is_vision(serial):
+            raise RuntimeError("pet recognition is only offered for the Granary 2 Vision (PLAF205)")
+        if not await vision_maybe_sync(serial, force=True):
+            raise RuntimeError("nothing was sent: the feeder is offline, or no pet has a reference yet")
     elif "_set_feed_portions" in cmd:
         _set_feed_portions(serial, cmd["_set_feed_portions"])
     elif cmd.get("_open_door"):
@@ -1990,6 +2008,483 @@ async def handle_ha_command(serial: str, cmd: dict):
             asyncio.ensure_future(_publish_ha_state(serial))
 
 
+def _after_pet_ate(serial: str, pet_id: str | None, duration_secs: int) -> None:
+    """After a meal was logged for a pet (One RFID tag, or the Granary 2 Vision's camera):
+    clears a firing "hasn't eaten" alert and queues the optional eating notification."""
+    import storage as _storage
+    import time as _time
+    pets = _storage.get_pets()
+    cfg = _storage.get_devices().get(serial, {})
+    # Auto-dismiss no-eat alert if one was firing
+    was_alerted = bool(pet_id and (_pet_no_eat_alerted.pop(pet_id, False)
+                                   or pets.get(pet_id, {}).get("no_eat_alerted_for")))
+    if was_alerted:
+        _storage.save_pet(pet_id, {"no_eat_alerted_for": None})
+    if was_alerted:
+        try:
+            import notifications as _notif2
+            import storage as _st2
+            notif_id = f"petlibro_local_{pet_id[:8]}_no_eat"
+            # Clean up only where the alert itself was sent: the pet's own
+            # channel settings, the same ones the no-eat alert uses. (This
+            # used to force bell and mobile on, so a pet with mobile off
+            # still got a mobile "clear" every time it ate.)
+            _pet_ch = pets.get(pet_id, {})
+            asyncio.ensure_future(
+                _notif2.dismiss_notification(notif_id, _st2.get_settings(), {
+                    "notify_bell":   _pet_ch.get("notify_bell", True),
+                    "notify_mobile": _pet_ch.get("notify_mobile", False),
+                })
+            )
+        except Exception:
+            pass
+    # Pet eating notification -- independent on/off switch
+    # (notify_eating_activity) so this frequent, low-stakes
+    # ping can be turned off without also silencing the
+    # separate, rarer no-eat alert, which shares the same
+    # notify_bell/email/mobile channel fields.
+    try:
+        pet_cfg = pets.get(pet_id, {})
+        if pet_cfg.get("notify_eating_activity", True):
+            _queue_eating_notification(
+                pet_id or serial, pet_cfg,
+                cfg.get("name") or serial[:8], duration_secs, _time.time())
+    except Exception:
+        _LOGGER.exception("Pet eating notification error")
+
+
+# ── Granary 2 Vision pet recognition (EXPERIMENTAL, see pet_vision.py) ────
+
+# A pet the camera recognises again within this long is the same visit: logged once.
+VISION_VISIT_GAP_SECS = 300
+# How long a photo sent for learning waits for the feeder's result before it counts as failed.
+VISION_LEARN_TIMEOUT_SECS = 180
+VISION_SYNC_RETRY_SECS = 600
+VISION_SYNC_MAX_TRIES = 3
+# In memory only, like _polar_rt: a pending flag resurrected after a restart would be stale.
+_vision_rt: dict[str, dict] = {}
+_vision_last_seen: dict[tuple, float] = {}
+_vision_jobs: dict[str, dict] = {}   # cropId -> {serial, pet_id, ts, file}
+_VISION_CMDS = frozenset({"PET_PROFILE_SERVICE", "EMBEDDING_RECALC_SERVICE",
+                          "EMBEDDING_RECALC_RESULT_EVENT", "PET_RECOGNITION_EVENTS",
+                          "DEVICE_BENEFITS_EVENT", "PET_EATING_RECOGNITION_EVENTS"})
+
+# Image "benefits" (the switch behind Petlibro's paid plan, see pet_vision.py). With them on,
+# the feeder reports each pet's meals (PET_EATING_RECOGNITION_EVENTS). The window is all day,
+# the image limit effectively endless and video off. The counters only reset when the key
+# changes, so the key stays the same. No S3 credential is ever sent: that would also make the
+# feeder upload its snapshots, and without one it posts no PET_RECOGNITION_EVENTS.
+VISION_BENEFITS_KEY = "petlibro-local-v1"
+VISION_BENEFITS_TYPE = "LOCAL"
+VISION_IMAGES_LIMIT = 1_000_000_000
+VISION_BENEFITS_RESEND_SECS = 60
+# A meal start and its end are paired by session and pet; unmatched starts are dropped after this.
+VISION_MEAL_MAX_SECS = 2 * 3600
+_vision_meals: dict[tuple, dict] = {}
+
+
+def _is_vision(serial: str) -> bool:
+    import storage as _storage
+    from device_types.feeders import granary as _granary
+    if _devices.get(serial, (None, None))[1] != "granary":
+        return False
+    return _granary.is_plaf205({**_storage.get_devices().get(serial, {}), "serial": serial})
+
+
+def _vision_pets(serial: str) -> list[tuple[str, str]]:
+    """(pet_id, name) of the pets linked to this feeder, in the order they were linked."""
+    import storage as _storage
+    pets = _storage.get_pets()
+    return [(pid, pets[pid].get("name") or "") for pid in _storage.get_devices().get(serial, {}).get("pet_ids", [])
+            if pid in pets]
+
+
+def _vision_status(serial: str, **fields) -> None:
+    import time as _time
+    now = int(_time.time())
+    if "learn" in fields:
+        fields["learn_ts"] = now
+    _vision_rt.setdefault(serial, {}).update(fields, ts=now)
+
+
+def _vision_view(serial: str) -> dict:
+    """What the Overview tab shows (no vectors)."""
+    import pet_vision as _pv
+    import time as _time
+    if serial not in _devices or not _is_vision(serial):
+        return {}
+    _vision_expire_jobs()
+    now = _time.time()
+    learning = {j["pet_id"]: j["ts"] for j in _vision_jobs.values()
+                if j["serial"] == serial and now - j["ts"] < VISION_LEARN_TIMEOUT_SECS}
+    on_feeder = {p["id"] for p in _pv.profile_pets(_vision_pets(serial))}
+    return {"vision": {
+        "pets": [{"id": pid, "name": name, "vision_id": _pv.vision_id(pid), "refs": _pv.ref_count(pid),
+                  "learning": pid in learning, "on_feeder": _pv.vision_id(pid) in on_feeder}
+                 for pid, name in _vision_pets(serial)],
+        "unknown": _pv.unknown_sightings(serial),
+        # A photo's outcome is shown for 10 minutes, then dropped from the status line.
+        "status": {k: v for k, v in _vision_rt.get(serial, {}).items()
+                   if not k.startswith("learn") or now - _vision_rt[serial].get("learn_ts", 0) < 600},
+        "in_sync": _pv.synced_hash(serial) == _pv.profile_hash(_pv.profile_pets(_vision_pets(serial))),
+        "benefits_wanted": bool(_storage_cfg(serial).get("vision_benefits")),
+        "benefits": _vision_rt.get(serial, {}).get("benefits"),
+    }}
+
+
+def _storage_cfg(serial: str) -> dict:
+    import storage as _storage
+    return _storage.get_devices().get(serial, {})
+
+
+def _vision_benefits_payload(on: bool) -> dict:
+    import time as _time
+    return {
+        "cmd": "DEVICE_BENEFITS_EVENT",
+        "msgId": f"benefits{int(_time.time() * 1000)}",
+        "benefitsType": VISION_BENEFITS_TYPE,
+        "key": VISION_BENEFITS_KEY,
+        "timeWindows": [{"start": "00:00", "end": "23:59", "isAllDay": True,
+                         "imagesLimit": VISION_IMAGES_LIMIT if on else 0, "videosLimit": 0}],
+    }
+
+
+async def vision_set_benefits(serial: str, on: bool) -> None:
+    """Turns the feeder's image benefits on (all day, video off) or off. Off sends the same
+    window with no images allowed, so the feeder does not go back to asking every 10 s."""
+    import storage as _storage
+    import time as _time
+    if serial not in _devices or not _is_vision(serial):
+        raise RuntimeError("pet recognition is only offered for the Granary 2 Vision (PLAF205)")
+    _storage.save_device(serial, {"vision_benefits": bool(on)})
+    if not _online.get(serial):
+        return   # sent when it next reports its benefits
+    ok = await send_command(serial, _vision_benefits_payload(on))
+    _vision_rt.setdefault(serial, {})["benefits_sent"] = _time.time()
+    _LOGGER.info("DEVICE_BENEFITS_EVENT to %s... (images %s): %s", serial[:6], "on" if on else "off", "sent" if ok else "failed")
+    if not ok:
+        raise RuntimeError("the setting was not sent")
+
+
+def _vision_benefits_report(serial: str, data: dict) -> None:
+    """The feeder's own DEVICE_BENEFITS_EVENT (on every connect, and every 10 s while it has
+    none). Kept for the Overview tab; when the owner turned benefits on and the feeder's
+    differ (a reset, or another server changed them), they are sent again."""
+    import time as _time
+    windows = data.get("timeWindows") if isinstance(data.get("timeWindows"), list) else []
+    w = windows[0] if windows and isinstance(windows[0], dict) else {}
+    count = data.get("currentImageUploadsCnt") if isinstance(data.get("currentImageUploadsCnt"), int) else 0
+    limit = w.get("imagesLimit") if isinstance(w.get("imagesLimit"), int) else 0
+    report = {
+        "image_on": bool(w.get("start")) and limit > count,
+        "video_on": bool(w.get("start")) and isinstance(w.get("videosLimit"), int) and w["videosLimit"] > (data.get("currentVideoUploadsCnt") or 0),
+        "images_counted": count,
+        "type": str(data.get("benefitsType") or "")[:49],
+        "ts": int(_time.time()),
+    }
+    rt = _vision_rt.setdefault(serial, {})
+    rt["benefits"] = report
+    if not _storage_cfg(serial).get("vision_benefits"):
+        return   # never touch benefits the owner didn't ask this app to manage
+    ours = report["image_on"] and not report["video_on"] and report["type"] == VISION_BENEFITS_TYPE
+    if not ours and _time.time() - rt.get("benefits_sent", 0) >= VISION_BENEFITS_RESEND_SECS:
+        rt["benefits_sent"] = _time.time()
+        _LOGGER.info("Benefits on %s... are not this app's, sending them again", serial[:6])
+        asyncio.ensure_future(send_command(serial, _vision_benefits_payload(True)))
+
+
+async def vision_maybe_sync(serial: str, force: bool = False) -> bool:
+    """Sends this feeder its pet table (PET_PROFILE_SERVICE) when it differs from what the
+    feeder last acknowledged. The sync REPLACES the feeder's table, so an empty one is only
+    ever sent to clear pets this app put there itself: a feeder moved from the Petlibro
+    cloud keeps the profiles the cloud gave it until this app has a pet to send."""
+    import pet_vision as _pv
+    import time as _time
+    if serial not in _devices or not _is_vision(serial) or not _online.get(serial) or _client_ref is None:
+        return False
+    pets = _pv.profile_pets(_vision_pets(serial))
+    digest = _pv.profile_hash(pets)
+    previous = _pv.synced_hash(serial)
+    if not force and digest == previous:
+        return False
+    if not pets and previous is None:
+        return False
+    pending = _vision_rt.get(serial, {})
+    tries = pending.get("tries", 0) if pending.get("hash") == digest and pending.get("state") != "refused" else 0
+    if not force and tries:
+        # This table was sent and not acknowledged (yet). It can be large (11 pets x 20
+        # vectors is about 1.5 MB), so it is resent at most VISION_SYNC_MAX_TRIES times,
+        # VISION_SYNC_RETRY_SECS apart, until something changes or Send to feeder is pressed.
+        if tries >= VISION_SYNC_MAX_TRIES or _time.time() - pending.get("ts", 0) < VISION_SYNC_RETRY_SECS:
+            return False
+    msg_id = f"{serial}_pets{int(_time.time() * 1000)}"
+    ok = await send_command(serial, {"cmd": "PET_PROFILE_SERVICE", "msgId": msg_id, "pets": pets})
+    _vision_status(serial, state="sent" if ok else "send_failed", hash=digest, msg_id=msg_id, count=len(pets),
+                   tries=tries + 1)
+    _LOGGER.info("PET_PROFILE_SERVICE to %s...: %d pet(s), %d vector(s): %s", serial[:6], len(pets),
+                 sum(len(p["embeddings"]) for p in pets), "sent" if ok else "failed")
+    return ok
+
+
+_vision_sync_soon: set[str] = set()
+
+
+def vision_changed() -> None:
+    """A pet, its vectors or a feeder's pet links changed. Every Granary 2 Vision is
+    checked: vision_maybe_sync only sends to one whose table really differs. Changes
+    within 2 seconds of each other (several photos learned in a row) make one sync,
+    since every sync sends the feeder its whole table."""
+    async def _later(serial: str) -> None:
+        await asyncio.sleep(2)
+        _vision_sync_soon.discard(serial)
+        await vision_maybe_sync(serial)
+    for serial in list(_devices):
+        if serial not in _vision_sync_soon:
+            _vision_sync_soon.add(serial)
+            asyncio.ensure_future(_later(serial))
+
+
+async def vision_learn_photo(serial: str, pet_id: str, file_name: str, width: int, height: int) -> None:
+    """Asks the feeder to compute a reference vector from a photo it downloads from this app
+    (EMBEDDING_RECALC_SERVICE). The crop is the whole photo: [0, 0, w-1, h-1] reads the
+    same whether the firmware takes corners or x, y, width, height."""
+    import pet_vision as _pv
+    import storage as _storage
+    import time as _time
+    import uuid as _uuid
+    if serial not in _devices or not _is_vision(serial):
+        raise RuntimeError("pet recognition is only offered for the Granary 2 Vision (PLAF205)")
+    if pet_id not in dict(_vision_pets(serial)):
+        raise RuntimeError("link this pet to the feeder first (Edit Device)")
+    if not _online.get(serial):
+        raise RuntimeError("the feeder is offline")
+    base_url = _storage.get_settings().get("local_audio_base_url", "").strip().rstrip("/")
+    if not base_url:
+        raise RuntimeError("set the Local Audio Base URL in Settings first: the feeder downloads the photo from it")
+    crop_id = _uuid.uuid4().hex
+    job = {
+        "cropId": crop_id,
+        "fullId": crop_id,
+        "fullUrl": f"{base_url}/images/{file_name}",
+        "coordinate": [0, 0, int(width) - 1, int(height) - 1],
+        "recModelVersion": _pv.MODEL_VERSION,
+        "petId": _pv.vision_id(pet_id, create=True),
+    }
+    msg_id = f"{serial}_emb{int(_time.time() * 1000)}"
+    _vision_jobs[crop_id] = {"serial": serial, "pet_id": pet_id, "ts": _time.time(), "file": file_name, "msg_id": msg_id}
+    ok = await send_command(serial, {"cmd": "EMBEDDING_RECALC_SERVICE", "msgId": msg_id, "photos": [job]})
+    _LOGGER.info("EMBEDDING_RECALC_SERVICE to %s... for pet %s (%dx%d): %s",
+                 serial[:6], pet_id[:8], width, height, "sent" if ok else "failed")
+    if not ok:
+        _vision_jobs.pop(crop_id, None)
+        _vision_remove_photo(file_name)
+        raise RuntimeError("the request was not sent")
+    _vision_status(serial, learn="sent", learn_pet=pet_id)
+
+
+def _vision_remove_photo(file_name: str) -> None:
+    import os as _os
+    if file_name.startswith("vision_") and "/" not in file_name:
+        for ext in ("jpg",):
+            try:
+                _os.remove(f"/data/images/{file_name}.{ext}")
+            except FileNotFoundError:
+                pass
+            except Exception:
+                _LOGGER.exception("Could not remove the learning photo %s", file_name)
+
+
+def _vision_expire_jobs() -> None:
+    import time as _time
+    now = _time.time()
+    for crop_id, job in list(_vision_jobs.items()):
+        if now - job["ts"] >= VISION_LEARN_TIMEOUT_SECS:
+            _vision_jobs.pop(crop_id, None)
+            _vision_remove_photo(job["file"])
+            _vision_status(job["serial"], learn="timeout", learn_pet=job["pet_id"])
+            _LOGGER.info("No EMBEDDING_RECALC_RESULT_EVENT from %s... within %ds", job["serial"][:6], VISION_LEARN_TIMEOUT_SECS)
+
+
+async def vision_assign_sighting(serial: str, key: str, pet_id: str) -> None:
+    """The owner says who an unrecognised sighting was: its vector becomes a reference."""
+    import pet_vision as _pv
+    if serial not in _devices or not _is_vision(serial):
+        raise RuntimeError("pet recognition is only offered for the Granary 2 Vision (PLAF205)")
+    if pet_id not in dict(_vision_pets(serial)):
+        raise RuntimeError("link this pet to the feeder first (Edit Device)")
+    vec = _pv.take_unknown(serial, str(key))
+    if vec is None or not _pv.add_ref(pet_id, vec, "sighting"):
+        raise RuntimeError("that sighting is gone")
+    _LOGGER.info("Sighting on %s... assigned to pet %s (%d reference(s))", serial[:6], pet_id[:8], _pv.ref_count(pet_id))
+    vision_changed()
+
+
+def vision_clear_pet(pet_id: str) -> None:
+    import pet_vision as _pv
+    n = _pv.clear_refs(pet_id)
+    _LOGGER.info("Cleared %d reference(s) of pet %s", n, pet_id[:8])
+    vision_changed()
+
+
+def _vision_items(data: dict, keys: tuple) -> list[dict]:
+    """The per-pet or per-photo entries of a message: the first list of objects found
+    under one of keys, else the message itself (the key names were not seen on the wire)."""
+    for key in keys:
+        if isinstance(data.get(key), list):
+            return [x for x in data[key] if isinstance(x, dict)]
+    for value in data.values():
+        if isinstance(value, list) and value and all(isinstance(x, dict) for x in value):
+            return value
+    return [data]
+
+
+def _vision_meal_event(serial: str, data: dict) -> None:
+    """PET_EATING_RECOGNITION_EVENTS: the camera saw a pet start or stop eating (one feeding
+    session, keyed by sessionId; position is the bowl, left or right, or null on one bowl).
+    A recognised linked pet's meal is logged as pet_eating, like the One RFID's, once it
+    ends and lasted at least the feeder's minimum eating time. A pet the feeder didn't
+    recognise is logged as unknown_eating, never credited to a pet."""
+    import storage as _storage
+    import pet_vision as _pv
+    import time as _time
+    now = _time.time()
+    for key in [k for k, v in _vision_meals.items() if now - v["ts"] > VISION_MEAL_MAX_SECS]:
+        _vision_meals.pop(key, None)
+    linked = dict(_vision_pets(serial))
+    cfg = _storage.get_devices().get(serial, {})
+    try:
+        min_secs = int(cfg.get("min_eating_secs", 30))
+    except (TypeError, ValueError):
+        min_secs = 30
+    session = str(data.get("sessionId", ""))
+    for item in _vision_items(data, ("pets",)):
+        raw_id = item.get("petId")
+        pet_id = _pv.pet_for_vision_id(raw_id) if raw_id not in (None, "", 0) else None
+        if pet_id not in linked:
+            pet_id = None
+        bowl = item.get("position") if item.get("position") in ("left", "right") else None
+        key = (serial, session, pet_id or f"unknown:{raw_id}")
+        kind = item.get("type")
+        if kind == "start_eating":
+            _vision_meals[key] = {"ts": now, "bowl": bowl}
+            continue
+        if kind != "end_eating":
+            continue
+        started = _vision_meals.pop(key, None)
+        if started is None:
+            _LOGGER.info("Meal end on %s... without its start (session %s), not logged", serial[:6], session[:12])
+            continue
+        duration_secs = int(now - started["ts"])
+        if duration_secs < min_secs:
+            continue
+        extra = {"duration_secs": duration_secs, "source": "camera"}
+        if bowl or started.get("bowl"):
+            extra["bowl"] = bowl or started["bowl"]
+        if pet_id:
+            extra["pet_id"] = pet_id
+            _storage.log_feeder_event(serial, "pet_eating", extra=extra)
+            schedule_ha_pets_publish()
+            _after_pet_ate(serial, pet_id, duration_secs)
+            _LOGGER.info("Camera on %s...: pet %s ate for %ds", serial[:6], pet_id[:8], duration_secs)
+        else:
+            _storage.log_feeder_event(serial, "unknown_eating", extra=extra)
+
+
+def _handle_vision_message(serial: str, topic_str: str, data: dict, cmd) -> bool:
+    """Pet-recognition messages from a Granary 2 Vision. True when handled."""
+    import pet_vision as _pv
+    import storage as _storage
+    import time as _time
+
+    if cmd == "PET_PROFILE_SERVICE":
+        # code 0 stored; 4000 invalid request, 4001 pet id missing or <= 0, 4002 name
+        # missing, 4005 the feeder could not store a pet. (A malformed list can also come
+        # back 0, so the list sent is always well formed: see pet_vision.profile_pets.)
+        code = data.get("code")
+        pending = _vision_rt.get(serial, {})
+        if pending.get("state") == "sent" and data.get("msgId") in (None, "", pending.get("msg_id")):
+            if code == 0:
+                _pv.set_synced(serial, pending.get("hash"))
+                _vision_status(serial, state="ok", code=0)
+            else:
+                _vision_status(serial, state="refused", code=code)
+        _LOGGER.info("PET_PROFILE_SERVICE reply from %s...: code=%s", serial[:6], code)
+        _mark_online(serial)
+        return True
+
+    if cmd == "EMBEDDING_RECALC_SERVICE":
+        # The feeder's answer to the request itself: 0 accepted, -1 invalid request,
+        # -2 queue full, -3 still busy with earlier photos. The vector comes later in
+        # EMBEDDING_RECALC_RESULT_EVENT; a refused request gets none, so its job ends now.
+        code = data.get("code")
+        _LOGGER.info("EMBEDDING_RECALC_SERVICE reply from %s...: code=%s", serial[:6], code)
+        if code not in (None, 0):
+            for crop_id, job in list(_vision_jobs.items()):
+                if job["serial"] == serial and job.get("msg_id") == data.get("msgId"):
+                    _vision_jobs.pop(crop_id, None)
+                    _vision_remove_photo(job["file"])
+                    _vision_status(serial, learn="refused", learn_code=code, learn_pet=job["pet_id"])
+        _mark_online(serial)
+        return True
+
+    if cmd == "EMBEDDING_RECALC_RESULT_EVENT":
+        # Neither this nor PET_RECOGNITION_EVENTS expects a reply (firmware: plain QoS 1 posts).
+        for item in _vision_items(data, ("photos", "results", "list")):
+            job = _vision_jobs.pop(str(item.get("cropId")), None)
+            if job is None:
+                _LOGGER.info("EMBEDDING_RECALC_RESULT_EVENT from %s... for a photo this app did not send", serial[:6])
+                continue
+            _vision_remove_photo(job["file"])
+            if job["serial"] != serial:
+                continue
+            pet_id = job["pet_id"]
+            if _pv.add_ref(pet_id, item.get("embedding"), "photo"):
+                _vision_status(serial, learn="ok", learn_pet=pet_id)
+                _LOGGER.info("Reference learned on %s... for pet %s (%d now)", serial[:6], pet_id[:8], _pv.ref_count(pet_id))
+                vision_changed()
+            else:
+                _vision_status(serial, learn="failed", learn_pet=pet_id, learn_code=item.get("code"))
+                _LOGGER.info("EMBEDDING_RECALC_RESULT_EVENT from %s... without a usable vector (code=%s)",
+                             serial[:6], item.get("code"))
+        _mark_online(serial)
+        asyncio.ensure_future(_publish_ha_state(serial))
+        return True
+
+    if cmd == "DEVICE_BENEFITS_EVENT":
+        _vision_benefits_report(serial, data)
+        _mark_online(serial)
+        return True
+
+    if cmd == "PET_EATING_RECOGNITION_EVENTS":
+        _vision_meal_event(serial, data)
+        _mark_online(serial)
+        return True
+
+    if cmd == "PET_RECOGNITION_EVENTS":
+        # Only sent while the feeder's image "benefits" are on (see pet_vision.py).
+        now = _time.time()
+        linked = dict(_vision_pets(serial))
+        for item in _vision_items(data, ("pets", "petList", "list", "results")):
+            pet_id = _pv.pet_for_vision_id(item.get("petId")) if item.get("petId") not in (None, "", 0) else None
+            if pet_id is None or pet_id not in linked:
+                _pv.record_unknown(serial, item, now)
+                continue
+            last = _vision_last_seen.get((serial, pet_id), 0)
+            _vision_last_seen[(serial, pet_id)] = now
+            if now - last < VISION_VISIT_GAP_SECS:
+                continue
+            extra = {"pet_id": pet_id}
+            if isinstance(item.get("reidScore"), (int, float)):
+                extra["reid_score"] = item["reidScore"]
+            _storage.log_feeder_event(serial, "pet_seen", extra=extra)
+            schedule_ha_pets_publish()
+            _LOGGER.info("Camera on %s... recognised pet %s", serial[:6], pet_id[:8])
+        _mark_online(serial)
+        return True
+
+    return False
+
+
 # ── Message handling ───────────────────────────────────────────────────────
 
 def _handle_message(serial: str, topic_str: str, raw: str):
@@ -2006,6 +2501,9 @@ def _handle_message(serial: str, topic_str: str, raw: str):
     cmd = data.get("cmd")
 
     if _devices.get(serial, (None, None))[1] == "polar" and _handle_polar_message(serial, topic_str, data, cmd):
+        return
+
+    if cmd in _VISION_CMDS and _is_vision(serial) and _handle_vision_message(serial, topic_str, data, cmd):
         return
 
     if cmd == "NTP":
@@ -2115,42 +2613,7 @@ def _handle_message(serial: str, topic_str: str, raw: str):
                                        "rfid_tag": act_tag, "pet_id": pet_id},
                             )
                             schedule_ha_pets_publish()
-                            # Auto-dismiss no-eat alert if one was firing
-                            was_alerted = bool(pet_id and (_pet_no_eat_alerted.pop(pet_id, False)
-                                                           or pets.get(pet_id, {}).get("no_eat_alerted_for")))
-                            if was_alerted:
-                                _storage.save_pet(pet_id, {"no_eat_alerted_for": None})
-                            if was_alerted:
-                                try:
-                                    import notifications as _notif2
-                                    import storage as _st2
-                                    notif_id = f"petlibro_local_{pet_id[:8]}_no_eat"
-                                    # Clean up only where the alert itself was sent: the pet's own
-                                    # channel settings, the same ones the no-eat alert uses. (This
-                                    # used to force bell and mobile on, so a pet with mobile off
-                                    # still got a mobile "clear" every time it ate.)
-                                    _pet_ch = pets.get(pet_id, {})
-                                    asyncio.ensure_future(
-                                        _notif2.dismiss_notification(notif_id, _st2.get_settings(), {
-                                            "notify_bell":   _pet_ch.get("notify_bell", True),
-                                            "notify_mobile": _pet_ch.get("notify_mobile", False),
-                                        })
-                                    )
-                                except Exception:
-                                    pass
-                            # Pet eating notification -- independent on/off switch
-                            # (notify_eating_activity) so this frequent, low-stakes
-                            # ping can be turned off without also silencing the
-                            # separate, rarer no-eat alert, which shares the same
-                            # notify_bell/email/mobile channel fields.
-                            try:
-                                pet_cfg = pets.get(pet_id, {})
-                                if pet_cfg.get("notify_eating_activity", True):
-                                    _queue_eating_notification(
-                                        pet_id or serial, pet_cfg,
-                                        cfg.get("name") or serial[:8], duration_secs, _time.time())
-                            except Exception:
-                                _LOGGER.exception("Pet eating notification error")
+                            _after_pet_ate(serial, pet_id, duration_secs)
                     except Exception:
                         _LOGGER.exception("PET_IDENTIFY_EVENT eating session error")
         _mark_online(serial)
@@ -3375,6 +3838,9 @@ async def _offline_watchdog():
                 if now - _last_attr_poll.get(serial, 0) < ATTR_POLL_INTERVAL_SECS:
                     continue
                 await _poll_attr_state(serial, device_type)
+                # Catches pet renames, deletions and links changed while it was offline.
+                await vision_maybe_sync(serial)
+            _vision_expire_jobs()
 
         # Pet "today" totals start again at local midnight (issue #26).
         import datetime as _dt
