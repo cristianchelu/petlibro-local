@@ -23,7 +23,7 @@ finds exactly one 88-byte CERT value.
 packages. Details: docs/devices.md, "Granary 2 Vision".
 """
 import argparse
-import shutil
+import os
 import sqlite3
 import sys
 import time
@@ -69,6 +69,15 @@ def find_cert_rows(conn: sqlite3.Connection) -> list[dict]:
     return by_key or by_id
 
 
+def _remove_created(paths: set, db: str) -> None:
+    for p in (db + "-wal", db + "-shm"):
+        if p not in paths and os.path.exists(p) and os.path.getsize(p) in (0, 32768):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("db", help="a copy of /oem/database/device_params_new.db from the feeder")
@@ -76,16 +85,32 @@ def main() -> int:
     ap.add_argument("--yes", action="store_true", help="really write (without it --set is a dry run)")
     args = ap.parse_args()
 
+    if not os.path.isfile(args.db):
+        print("No such file: %s" % args.db)
+        return 2
+    # Only a log that was already there and has something in it counts: opening a WAL
+    # database makes SQLite create empty -wal and -shm files, removed again below.
+    existed = {p for p in (args.db + "-wal", args.db + "-shm") if os.path.exists(p)}
+    has_wal = os.path.exists(args.db + "-wal") and os.path.getsize(args.db + "-wal") > 0
     mode = "rw" if args.set is not None and args.yes else "ro"
     try:
         conn = sqlite3.connect("file:%s?mode=%s" % (args.db, mode), uri=True)
         rows = find_cert_rows(conn)
+        journal = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
     except sqlite3.DatabaseError as exc:
         print("Could not read %s as an SQLite database: %s" % (args.db, exc))
         return 2
+    if journal == "wal":
+        # Recent changes may sit in the -wal file next to the database, not in it.
+        print("Note: this database uses a write-ahead log (%s-wal). %s" % (
+            os.path.basename(args.db),
+            "It was found next to the file and is read together with it." if has_wal else
+            "No -wal file is next to it. If the feeder had one, copy it here too, with the same name."))
 
     if not rows:
         print("No CERT setting found (looked for a row naming \"CERT\", or id 9 with an 88-byte value).")
+        if journal == "wal" and not has_wal:
+            print("It may be in the feeder's -wal file: copy device_params_new.db-wal here too and try again.")
         print("Tables in this file:")
         for (name, sql) in conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"):
             print("  %s: %s" % (name, sql))
@@ -116,10 +141,11 @@ def main() -> int:
         print("Dry run: would set byte 0x10 from %d to %d. Add --yes to write." % (current, args.set))
         return 0
 
+    # A complete, standalone copy (SQLite's backup also takes what is still in the -wal file).
     backup = "%s.bak-%s" % (args.db, time.strftime("%Y%m%d-%H%M%S"))
-    conn.close()
-    shutil.copy2(args.db, backup)
-    conn = sqlite3.connect(args.db)
+    with sqlite3.connect(backup) as dest:
+        conn.backup(dest)
+    dest.close()
     with conn:
         quoted_t = '"%s"' % row["table"].replace('"', '""')
         quoted_c = '"%s"' % row["column"].replace('"', '""')
@@ -128,10 +154,30 @@ def main() -> int:
     if n != 1:
         print("The row changed while writing; nothing was written. The backup is %s." % backup)
         return 1
-    print("Byte 0x10 set from %d to %d. Original kept as %s." % (current, args.set, backup))
-    print("Copy the file back to /oem/database/device_params_new.db on the feeder and reboot it.")
+    if journal == "wal":
+        # Fold the log into the file, so the one file holds everything.
+        # Its mode stays as it was; only the contents move into the file.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    for leftover in (args.db + "-wal", args.db + "-shm"):
+        if os.path.exists(leftover) and os.path.getsize(leftover) == 0:
+            os.remove(leftover)
+    print("Byte 0x10 set from %d to %d. Original kept as %s (a complete copy)." % (current, args.set, backup))
+    print("Copy %s back to /oem/database/device_params_new.db on the feeder and reboot it." % os.path.basename(args.db))
+    if journal == "wal" or has_wal:
+        print("IMPORTANT: when you put it back, delete the feeder's device_params_new.db-wal and -shm files at the")
+        print("same time (see the guide), or they can undo this change.")
     return 0
 
 
+def _main() -> int:
+    import atexit
+    db = next((a for a in sys.argv[1:] if not a.startswith("-")), None)
+    if db:
+        before = {p for p in (db + "-wal", db + "-shm") if os.path.exists(p)}
+        atexit.register(_remove_created, before, db)
+    return main()
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_main())

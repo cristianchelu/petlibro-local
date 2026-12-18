@@ -482,8 +482,8 @@ async def handle_api_device_command(request):
         # Normal command dicts fall through to send_command inside that function.
         result = await devices.handle_ha_command(serial, payload)
         return web.json_response({"status": "ok", **(result if isinstance(result, dict) else {})})
-    except polar_control.PolarError as exc:
-        # A Polar command refused on purpose; the text is ours and safe to show.
+    except (polar_control.PolarError, devices.Plaf205Error) as exc:
+        # A Polar or Granary 2 Vision command refused on purpose; the text is ours and safe to show.
         return web.Response(status=400, text=str(exc))
     except Exception:
         _LOGGER.exception("Command failed for %s...", serial[:6])

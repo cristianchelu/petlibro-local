@@ -34,6 +34,14 @@ import uuid
 _TOPIC = re.compile(r"^dl/([^/]+)/([^/]+)/device/([^/]+)/(post|sub)$")
 
 
+SIM_CAMERA_ID = "00000000-0000-4000-8000-000000000205"
+# The camera fields the PLAF205 reports (DL_MQTT_POST_packCameraInfoAttr), factory-like values.
+SIM_CAMERA = {"cameraSwitch": True, "enableCamera": True, "cameraAgingType": 1, "petDetectionSwitch": True,
+              "resolution": "P1080", "nightVisionMode": "AUTO_FULL_COLOR", "nightVisionSensitivity": "MEDIUM",
+              "enableReverseCamera": False, "enableMotionTracking": False, "videoWatermarkSwitch": True,
+              "enableFillLight": False, "enableAudioRecording": True, "fillLightBrightness": 50}
+
+
 def _now_ms():
     return int(time.time() * 1000)
 
@@ -44,12 +52,19 @@ def _built_in(model):
     # PLAF203 firmware 3.1.49+; the PLAF205 firmware has the same handler).
     binding = [(0.0, "system", {"cmd": "BINDING", "ts": ts, "msgId": uuid.uuid4().hex})] \
         if model in ("PLAF203", "PLAF205") else []
+    if model == "PLAF205":
+        # A guess: the firmware wants the reply to carry a cameraId, so the request
+        # probably carries the feeder's own (never captured).
+        binding[0][2].update(cameraId=SIM_CAMERA_ID, bindId=1)
+    attrs = {"cmd": "ATTR_PUSH_EVENT", "ts": ts, "surplusGrain": True, "grainOutletState": True,
+             "electricQuantity": 100, "powerType": 3, "volume": 40}
+    if model == "PLAF205":
+        attrs.update(SIM_CAMERA)
     return binding + [
         (0.0, "event", {"cmd": "DEVICE_START_EVENT", "ts": ts, "msgId": uuid.uuid4().hex, "success": True,
                         "pid": model, "hardwareVersion": "1.0.0", "softwareVersion": "1.0.0"}),
         (0.5, "ntp", {"cmd": "NTP", "ts": ts}),
-        (1.0, "event", {"cmd": "ATTR_PUSH_EVENT", "ts": ts, "surplusGrain": True, "grainOutletState": True,
-                        "electricQuantity": 100, "powerType": 3, "volume": 40}),
+        (1.0, "event", attrs),
         (1.5, "heart", {"cmd": "HEARTBEAT", "count": 1, "rssi": -50, "wifiType": 1, "ts": ts}),
         (2.0, "event", {"cmd": "GET_FEEDING_PLAN_EVENT", "ts": ts, "msgId": uuid.uuid4().hex}),
     ]
@@ -228,6 +243,39 @@ async def run(args):
                 except ValueError:
                     continue
                 base = "dl/%s/%s/device/" % (model, serial)
+                cmd = body.get("cmd")
+                if model == "PLAF205" and cmd == "BINDING":
+                    print("DEVICE -> BINDING reply %s" % (
+                        "accepted (cameraId matches)" if body.get("code") == 0 and body.get("cameraId") == SIM_CAMERA_ID
+                        else "would be REJECTED: code 0 and a cameraId are required"))
+                    continue
+                if model == "PLAF205" and cmd == "FEEDING_PLAN_SERVICE":
+                    # Acked at once with no plans list (DL_MQTT_REC_parseFeedPlan).
+                    ack = {"cmd": cmd, "ts": _now_ms(), "msgId": body.get("msgId"), "code": 0}
+                    await client.publish(base + "service/post", json.dumps(ack), qos=1)
+                    for plan in body.get("plans") or []:
+                        bad = "" if "grainNum" in plan else "  REJECTED: no grainNum"
+                        print("DEVICE -> plan %s at %s days %s grain %s left %s right %s skip %s%s" % (
+                            plan.get("planId"), plan.get("executionTime"), plan.get("repeatDay"), plan.get("grainNum"),
+                            plan.get("leftGrainNum", "-"), plan.get("rightGrainNum", "-"), plan.get("skipDay", "-"), bad))
+                    continue
+                if model == "PLAF205" and cmd == "ATTR_SET_SERVICE":
+                    changed = {k: v for k, v in body.items() if k in SIM_CAMERA}
+                    SIM_CAMERA.update(changed)
+                    ack = {"cmd": cmd, "ts": _now_ms(), "msgId": body.get("msgId"), "code": 0}
+                    await client.publish(base + "service/post", json.dumps(ack), qos=1)
+                    report = {"cmd": "ATTR_PUSH_EVENT", "ts": _now_ms(), "msgId": uuid.uuid4().hex, **SIM_CAMERA}
+                    await client.publish(base + "config/post", json.dumps(report), qos=1)
+                    print("DEVICE -> settings applied: %s" % sorted(k for k in body if k not in ("cmd", "ts", "msgId")))
+                    continue
+                if model == "PLAF205" and cmd in ("PLAY_VOICE_SERVICE", "DEVICE_REBOOT", "BOWL_WEIGHT_CLEAR_SERVICE"):
+                    if cmd == "BOWL_WEIGHT_CLEAR_SERVICE":
+                        await asyncio.sleep(2)   # the zeroing answers once done
+                    code = 0 if cmd != "BOWL_WEIGHT_CLEAR_SERVICE" or body.get("bowl") in ("SINGLE", "LEFT", "RIGHT") else -1
+                    ack = {"cmd": cmd, "ts": _now_ms(), "msgId": body.get("msgId"), "code": code}
+                    await client.publish(base + "service/post", json.dumps(ack), qos=1)
+                    print("DEVICE -> %s %s: code %d" % (cmd, body.get("type") or body.get("bowl") or "", code))
+                    continue
                 if body.get("cmd") == "DEVICE_BENEFITS_EVENT":
                     # No reply, like the feeder. A new key resets the counters.
                     if body.get("key") is not None and body["key"] != benefits["key"]:

@@ -25,8 +25,8 @@ hash of what each feeder was last sent and acknowledged.
 
 From a second read of the firmware: recognition, matching and the profile sync run without
 Petlibro's subscription, but the feeder only POSTS PET_RECOGNITION_EVENTS while its image
-"benefits" flag is on (off by default, set by DEVICE_BENEFITS_EVENT, whose layout is not
-known yet). fullUrl may be plain http (libcurl, no scheme check, 15 s connect, 60 s total,
+"benefits" flag is on (off by default, set by DEVICE_BENEFITS_EVENT, see
+devices.vision_set_benefits) and it has an S3 credential. fullUrl may be plain http (libcurl, no scheme check, 15 s connect, 60 s total,
 HTTP errors fail). Neither event expects a reply.
 """
 import hashlib

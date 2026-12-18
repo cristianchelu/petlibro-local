@@ -301,6 +301,7 @@ function buildOverviewTab(device) {
       <label class="form-label">${t("overview.volume")}</label>
       <input class="form-input" id="feeder-granary-volume" type="number" min="0" max="100" value="${volume}">
     </div>`}
+    ${isPlaf205(device) ? buildPlaf205Section(device) : ""}
     ${isPlaf205(device) ? buildVisionSection(device) : ""}`;
   }
 
@@ -886,6 +887,26 @@ async function _wireAnimations(d) {
   };
 }
 
+// Dual-bowl Granary 2 Vision (PLAF205): a plan can set each bowl's amount.
+function _bowlPlans() {
+  return isPlaf205(_currentDevice) && String(_currentDevice?.variant || "").endsWith("d");
+}
+
+// "Left 1 portion · Right 2 portions" for a per-bowl plan, "" otherwise.
+function _planBowlLabel(plan) {
+  const l = plan.leftGrainNum, r = plan.rightGrainNum;
+  if (!Number.isInteger(l) || !Number.isInteger(r) || l + r <= 0) return "";
+  const f = n => n ? fmtPortions(n, _currentDevice?.calibrated_grams_per_portion, _currentDevice?.feed_unit) : "0";
+  return `${t("overview.bowl_left")} ${f(l)} · ${t("overview.bowl_right")} ${f(r)}`;
+}
+
+function _showBowlFields(on) {
+  const wrap = document.getElementById("sf-bowls-wrap");
+  if (wrap) wrap.style.display = on ? "" : "none";
+  const row = document.getElementById("sf-portions-row");
+  if (row) row.style.display = on ? "none" : "";
+}
+
 function buildScheduleTab(plans) {
   // Display in chronological (local time) order for readability, but keep
   // data-idx pointing at each plan's real position in the underlying array --
@@ -900,10 +921,11 @@ function buildScheduleTab(plans) {
     const skipped = _planSkipped(plan);
     const dayLabel = _schedDayLabel(_planLocalDays(plan));
     const portions = plan.grainNum || 1;
+    const amount = _planBowlLabel(plan) || fmtPortions(portions, _currentDevice?.calibrated_grams_per_portion, _currentDevice?.feed_unit);
     const sound = plan.enableAudio ? ` · ${t("schedule.sound_times", {n: plan.audioTimes||1})}` : "";
     return `<div class="sched-row${enabled?"":' disabled'}" data-idx="${i}">
       <div class="sched-time">${escHtml(fmtClockTime(_utcToLocal(plan.executionTime||"00:00")))}</div>
-      <div class="sched-meta">${escHtml(dayLabel)} · ${escHtml(fmtPortions(portions, _currentDevice?.calibrated_grams_per_portion, _currentDevice?.feed_unit))}${escHtml(sound)}${skipped ? ` · <span style="color:var(--pl-warning)">${t(_skipLabelKey(plan))}</span>` : ""}</div>
+      <div class="sched-meta">${escHtml(dayLabel)} · ${escHtml(amount)}${escHtml(sound)}${skipped ? ` · <span style="color:var(--pl-warning)">${t(_skipLabelKey(plan))}</span>` : ""}</div>
       <div class="sched-actions">
         ${skipped || _nextOccurrenceDayOffset(plan) !== null ? `<button class="sched-skip-btn" data-idx="${i}" title="${t(skipped ? "schedule.undo_skip" : "schedule.skip_today")}" style="background:none;border:1px solid ${skipped ? "var(--pl-warning)" : "var(--pl-border)"};border-radius:6px;cursor:pointer;padding:3px 8px;font-size:12px;line-height:1.2;color:${skipped ? "var(--pl-warning)" : "var(--pl-text)"}">${t(skipped ? "schedule.undo_btn" : "schedule.skip_btn")}</button>` : ""}
         <button class="sched-toggle${enabled?" on":""}" data-idx="${i}" title="${enabled?"Disable":"Enable"}"></button>
@@ -925,12 +947,25 @@ function buildScheduleTab(plans) {
         ${days.map((d,i)=>`<div class="day-chip on" data-rday="${_RDAY[i]}">${d}</div>`).join("")}
       </div>
     </div>
-    <div class="form-row">
+    <div class="form-row" id="sf-portions-row">
       <label>${t("schedule.portions")}</label>
       <div class="portion-chips" id="sf-portions">
         ${_portionRange(_currentDevice).map(n=>`<div class="portion-chip${n===1?" on":""}" data-n="${n}">${escHtml(fmtPortions(n, _currentDevice?.calibrated_grams_per_portion, _currentDevice?.feed_unit))}</div>`).join("")}
       </div>
     </div>
+    ${_bowlPlans() ? `<div class="form-row" style="display:flex;align-items:center;gap:10px">
+      <input type="checkbox" id="sf-bowls" style="width:16px;height:16px;accent-color:var(--pl-accent);flex-shrink:0">
+      <label for="sf-bowls" style="margin:0">${t("schedule.bowls")}</label>
+    </div>
+    <div class="form-row" id="sf-bowls-wrap" style="display:none">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        ${["left", "right"].map(side => `<label style="margin:0;font-size:13px;color:var(--pl-subtext)" for="sf-bowl-${side}">${t("overview.bowl_" + side)}</label>
+        <select class="form-input" id="sf-bowl-${side}" style="width:96px">
+          ${[0, ..._portionRange(_currentDevice)].map(n => `<option value="${n}">${n ? escHtml(fmtPortions(n, _currentDevice?.calibrated_grams_per_portion, _currentDevice?.feed_unit)) : "0"}</option>`).join("")}
+        </select>`).join("")}
+      </div>
+      <div class="form-hint" style="margin-top:6px">${t("schedule.bowls_hint")}</div>
+    </div>` : ""}
     <div class="form-row" style="display:flex;align-items:center;gap:10px">
       <input type="checkbox" id="sf-sound" style="width:16px;height:16px;accent-color:var(--pl-accent);flex-shrink:0">
       <label for="sf-sound" style="margin:0;flex-shrink:0">${t("schedule.sound")}</label>
@@ -1088,6 +1123,14 @@ function wireScheduleTabHandlers() {
     // Portions
     const portions = plan?.grainNum || 1;
     document.querySelectorAll(".portion-chip").forEach(c => c.classList.toggle("on", +c.dataset.n === portions));
+    const bowlsCheck = document.getElementById("sf-bowls");
+    if (bowlsCheck) {
+      const perBowl = !!_planBowlLabel(plan || {});
+      bowlsCheck.checked = perBowl;
+      document.getElementById("sf-bowl-left").value = perBowl ? plan.leftGrainNum : 1;
+      document.getElementById("sf-bowl-right").value = perBowl ? plan.rightGrainNum : 1;
+      _showBowlFields(perBowl);
+    }
     // Sound — new plans default to on (matches feeder factory default)
     const soundOn = plan ? (plan.enableAudio ?? true) : true;
     const soundCheck = document.getElementById("sf-sound");
@@ -1148,6 +1191,8 @@ function wireScheduleTabHandlers() {
     });
   }
 
+  document.getElementById("sf-bowls")?.addEventListener("change", e => _showBowlFields(e.target.checked));
+
   // Sound checkbox toggles the ×N input
   document.getElementById("sf-sound").addEventListener("change", e => {
     document.getElementById("sf-sound-times-wrap").style.display = e.target.checked ? "flex" : "none";
@@ -1173,7 +1218,13 @@ function wireScheduleTabHandlers() {
     if (!time) { alert(t("schedule.err_no_time")); return; }
     const repeatDay = Array.from(form.querySelectorAll(".day-chip.on")).map(c => +c.dataset.rday);
     if (repeatDay.length === 0) { alert(t("schedule.err_no_days")); return; }
-    const grainNum = +form.querySelector(".portion-chip.on")?.dataset.n || 1;
+    let grainNum = +form.querySelector(".portion-chip.on")?.dataset.n || 1;
+    let bowls = null;
+    if (document.getElementById("sf-bowls")?.checked) {
+      bowls = [+document.getElementById("sf-bowl-left").value || 0, +document.getElementById("sf-bowl-right").value || 0];
+      if (bowls[0] + bowls[1] === 0) { alert(t("overview.bowl_feed_none")); return; }
+      grainNum = bowls[0] + bowls[1];   // the total, for the totals shown elsewhere
+    }
     const enableAudio = document.getElementById("sf-sound").checked;
     const audioTimes = +document.getElementById("sf-sound-times").value || 1;
     const editIdx = document.getElementById("sf-edit-idx").value;
@@ -1184,6 +1235,7 @@ function wireScheduleTabHandlers() {
       enableAudio,
       audioTimes,
       grainNum,
+      ...(bowls ? {leftGrainNum: bowls[0], rightGrainNum: bowls[1]} : {}),
       syncTime: Date.now(),
       _enabled: editIdx !== "" ? (_schedPlans[+editIdx]._enabled !== false) : true,
     };
@@ -1435,6 +1487,7 @@ function wireDeviceTabHandlers(tabName) {
         setTimeout(() => { feedNow.textContent = t("overview.feed_now"); feedNow.disabled = false; }, 2000);
       };
     }
+    if (document.getElementById("p205-section")) wirePlaf205Section(d);
     if (document.getElementById("vision-section")) wireVisionSection(d);
     const feedBowls = document.getElementById("btn-feed-bowls");
     if (feedBowls) {

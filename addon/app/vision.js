@@ -94,6 +94,7 @@ async function _visionRefresh(serial, force) {
     const fresh = list.find(x => x.serial === serial);
     if (!fresh) return;
     _patchDevice(serial, fresh);
+    if (typeof _plaf205Refresh === "function") _plaf205Refresh(fresh);
     const key = JSON.stringify(fresh.vision || {});
     if (!force && key === _visionKey) return;
     // Not while the owner is picking a pet for a sighting.
