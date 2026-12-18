@@ -349,6 +349,9 @@ def _mqtt_model(device_type: str) -> str:
 # went to a topic the feeder never listens on. The first guess comes from the
 # serial prefix, then from what was learned from the device's own messages
 # (saved with the device, so it also holds right after a restart).
+# The Granary 2 Vision (PLAF205) has no entry: its serial prefix is not known (Granary 2
+# feeders have been seen with AF03 serials), so it is only told apart by the model in
+# its own topics, learned from its first message.
 _PREFIX_WIRE_MODELS = {"AF03": "PLAF203", "AF04": "PLAF108"}
 _WIRE_MODEL_RE = __import__("re").compile(r"^[A-Z0-9]{4,12}$")
 _wire_model: dict[str, str] = {}
@@ -1791,6 +1794,36 @@ def _feed_now_portions(serial: str) -> int:
     return ha_mqtt.feed_portions(_storage.get_devices().get(serial, {}))
 
 
+async def send_bowl_feed(serial: str, left, right) -> bool:
+    """Feed Now with a portion count per bowl, Granary 2 Vision (PLAF205) only (EXPERIMENTAL).
+
+    The PLAF205 firmware's MANUAL_FEEDING_SERVICE handler reads leftGrainNum and
+    rightGrainNum next to grainNum (from af205.bin; never captured). The dual-bowl
+    PLAF203 splits a plain grainNum between its bowls, so plain Feed Now stays the
+    default and this is an extra. Only the two per-bowl counts are sent, not
+    grainNum as well: if the firmware added the two, a feed could come out double,
+    while a missing grainNum can only make it refuse the feed."""
+    import storage as _storage
+    from device_types.feeders import granary as _granary
+    if serial not in _devices:
+        raise RuntimeError("unknown device")
+    cfg = {**_storage.get_devices().get(serial, {}), "serial": serial}
+    if _devices[serial][1] != "granary" or not _granary.is_plaf205(cfg):
+        raise RuntimeError("per-bowl feeding is only offered for the Granary 2 Vision (PLAF205)")
+    limit = ha_mqtt.max_feed_portions("granary")
+    counts = []
+    for n in (left, right):
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= limit:
+            raise RuntimeError(f"portions per bowl must be whole numbers from 0 to {limit}")
+        counts.append(n)
+    if not any(counts):
+        raise RuntimeError("no portions asked for")
+    ok = await send_command(serial, {"cmd": "MANUAL_FEEDING_SERVICE",
+                                     "leftGrainNum": counts[0], "rightGrainNum": counts[1]})
+    _LOGGER.info("Per-bowl Feed Now %s... (left %d, right %d): %s", serial[:6], counts[0], counts[1], "ok" if ok else "failed")
+    return ok
+
+
 def _set_feed_portions(serial: str, n) -> None:
     """Saves how many portions Home Assistant's Feed Now dispenses (issue #19)."""
     import storage as _storage
@@ -1814,6 +1847,10 @@ async def handle_ha_command(serial: str, cmd: dict):
         portions = _feed_now_portions(serial)
         ok = await send_command(serial, {"cmd": "MANUAL_FEEDING_SERVICE", "grainNum": portions})
         _LOGGER.info("API Feed Now %s... (%d portion%s): %s", serial[:6], portions, "" if portions == 1 else "s", "ok" if ok else "failed")
+    elif "_feed_bowls" in cmd:
+        bowls = cmd["_feed_bowls"] if isinstance(cmd["_feed_bowls"], dict) else {}
+        if not await send_bowl_feed(serial, bowls.get("left", 0), bowls.get("right", 0)):
+            raise RuntimeError("per-bowl feed was not sent")
     elif "_set_feed_portions" in cmd:
         _set_feed_portions(serial, cmd["_set_feed_portions"])
     elif cmd.get("_open_door"):
@@ -1981,6 +2018,17 @@ def _handle_message(serial: str, topic_str: str, raw: str):
     if cmd == "NTP_SYNC":
         # Device's ack of our NTP_SYNC (matched by msgId), carries its new clock.
         _handle_ntp_sync_ack(serial, data)
+        _mark_online(serial)
+        return
+
+    if cmd == "BINDING":
+        # Camera feeders: newer PLAF203 firmware (3.1.49+) is reported by
+        # rgnv/haos-petlibro-local to send BINDING on system/post and wait for the
+        # cloud's reply before DEVICE_START_EVENT, and the PLAF205 firmware has the
+        # same BINDING handler. Answered like the other acks. Its fields are not kept
+        # in the state: they may carry the binding token.
+        if topic_str.endswith("/system/post"):
+            asyncio.ensure_future(_ack_binding(serial, topic_str, data))
         _mark_online(serial)
         return
 
@@ -2742,6 +2790,23 @@ async def _handle_fountain_drink(serial: str, data: dict) -> None:
                 _LOGGER.exception("Pet drink notification error")
     except Exception:
         _LOGGER.exception("WEIGHT_CHANGE_EVENT handling error for %s...", serial[:6])
+
+
+async def _ack_binding(serial: str, system_topic: str, data: dict) -> None:
+    import time as _time
+    if _client_ref is None:
+        return
+    ack = json.dumps({
+        "cmd":   "BINDING",
+        "ts":    int(_time.time() * 1000),
+        "msgId": data.get("msgId", ""),
+        "code":  0,
+    })
+    try:
+        await _client_ref.publish(system_topic.replace("/post", "/sub"), ack)
+        _LOGGER.info("BINDING acked for %s...", serial[:6])
+    except Exception:
+        _LOGGER.exception("BINDING ack failed for %s...", serial[:6])
 
 
 async def _ack_device_start(serial: str, event_topic: str, data: dict) -> None:

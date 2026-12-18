@@ -37,7 +37,11 @@ def _now_ms():
 
 def _built_in(model):
     ts = _now_ms()
-    return [
+    # Camera feeders send BINDING on system/post first and wait for the reply (reported for
+    # PLAF203 firmware 3.1.49+; the PLAF205 firmware has the same handler).
+    binding = [(0.0, "system", {"cmd": "BINDING", "ts": ts, "msgId": uuid.uuid4().hex})] \
+        if model in ("PLAF203", "PLAF205") else []
+    return binding + [
         (0.0, "event", {"cmd": "DEVICE_START_EVENT", "ts": ts, "msgId": uuid.uuid4().hex, "success": True,
                         "pid": model, "hardwareVersion": "1.0.0", "softwareVersion": "1.0.0"}),
         (0.5, "ntp", {"cmd": "NTP", "ts": ts}),
@@ -143,7 +147,9 @@ async def run(args):
                     continue
                 if body.get("cmd") == "MANUAL_FEEDING_SERVICE":
                     base = "dl/%s/%s/device/" % (model, serial)
-                    msg_id, grains = body.get("msgId"), body.get("grainNum", 1)
+                    # A per-bowl feed (PLAF205) carries leftGrainNum/rightGrainNum instead of grainNum.
+                    per_bowl = (body.get("leftGrainNum") or 0) + (body.get("rightGrainNum") or 0)
+                    msg_id, grains = body.get("msgId"), body.get("grainNum") or per_bowl or 1
                     ack = {"cmd": "MANUAL_FEEDING_SERVICE", "ts": _now_ms(), "msgId": msg_id, "code": 0}
                     await client.publish(base + "service/post", json.dumps(ack), qos=1)
                     for finished, actual, step in ((False, 0, "GRAIN_START"), (True, grains, "GRAIN_END")):

@@ -30,6 +30,31 @@ Thanks to the owners of the repositories above, whose published work made this p
 
 **Granary Smart Camera Feeder (PLAF203, serial starting AF03):** Basic support only, from one owner's capture. It talks on MQTT model `PLAF203` and otherwise behaves like the Granary: Feed Now, feeding plans, Last Fed and the clock correction use the same messages, but I have not tested Feed Now or the Light and Buttons Lock switches on one. The camera is not supported, so there is no video. Its many camera settings are stored but not shown, and its camera access token is never stored. Its power readings are inconsistent (three different values in one boot), so no power alerts are built. If you own one, please tell me what works and what doesn't.
 
+## Granary 2 Vision (PLAF205, experimental)
+
+Built from the feeder's firmware (`af205.bin`, read with its symbols), not from a capture, and not run on a real feeder yet. Everything below is what the firmware's code says; please treat it as an experiment and stay near the feeder the first few times.
+
+**Adding it:** it's added as a Granary. Its serial prefix is not known (Granary 2 feeders have been seen with `AF03` serials, which Auto Setup takes for the PLAF203 camera feeder; that is fine, both are handled as a Granary). If Auto Setup doesn't recognize the serial, pick Granary Smart Feeder yourself. The app learns the model `PLAF205` from the feeder's first message and from then on sends everything to the `PLAF205` topics; its picture follows too. For a dual-bowl feeder, pick a dual-bowl color in Edit Device.
+
+**It needs a one-time change on the feeder.** Out of the box the Granary 2 Vision talks MQTT over TLS on port 8883, with its own client certificate, and only trusts Petlibro's certificate authority, so a DNS override alone can't move it to your broker and Auto Setup never sees it. The firmware decides this from one byte: byte `0x10` of the `CERT` setting (id 9, 88 bytes) in the SQLite database `/oem/database/device_params_new.db`. With that byte at 0 the feeder connects with plain MQTT on port 1883, the same as the other Petlibro feeders, and it stays that way across reboots. You need a root shell on the feeder to change it:
+
+1. Set the feeder up in the Petlibro app first, so it has your Wi-Fi and its MQTT login.
+2. Copy `/oem/database/device_params_new.db` off the feeder and keep a copy of the original.
+3. Run `python3 tools/af205_tls_flag.py device_params_new.db` to see the `CERT` value it finds, then `--set 0 --yes` to turn TLS off. It refuses to write unless it finds exactly one 88-byte `CERT` value, and keeps a `.bak` copy.
+4. Copy the file back, put the DNS override in place ([Networking](networking.md)) and reboot the feeder. Then add it with Auto Setup like any other device.
+
+`--set 1` (or the original file) turns TLS back on, for going back to the Petlibro cloud.
+
+**DNS:** `mqtt.us.petlibro.com` as for every device. The feeder also gets its time by SNTP from `ntp.aiotlibro.com` (then `pool.ntp.org`), and Petlibro Local answers its time requests over MQTT as for every feeder. It only calls `api.us.petlibro.com` to get its certificates on a new or reset feeder, so a feeder that was set up before you turn TLS off doesn't need it. Keeping TLS by having the feeder enroll with your own certificate authority is not supported: the feeder also checks that API against a certificate bundle stored on it, so it would need a change on the feeder as well.
+
+**What it should do, the same as the other Granaries:** Feed Now, feeding plans, Last Fed, the clock correction, and the Light, Buttons Lock and volume settings. The feed command, `MANUAL_FEEDING_SERVICE` with `grainNum`, is in the firmware; the settings group is the Granary's and not confirmed for this model. Newer camera feeders send `BINDING` on `system/post` when they connect and wait for the reply; Petlibro Local answers it.
+
+**Amount per bowl (dual bowl only):** the firmware's feed command also takes `leftGrainNum` and `rightGrainNum`. The Overview tab has a "Each bowl" row for this. It sends only those two numbers, not `grainNum` as well: if the feeder added them up a meal could come out double, while a missing `grainNum` can only make it refuse the feed. If it does nothing, plain Feed Now still works (the dual-bowl PLAF203 splits one amount between its bowls). Schedules keep one amount per meal, because the layout of a per-bowl plan is not known.
+
+**Not built:** the firmware has many more commands, most of them shared by Petlibro's camera feeders (a lid, feeding modes such as free feeding and anti-snatch, zeroing the bowl scale, pet profiles, the camera), and nothing shows which ones this feeder really has, so none are offered. No power alerts, for the same reason as the PLAF203. No camera video; the firmware has a dormant RTSP server, but starting it needs more than a setting.
+
+If you own one, the most useful thing is a log of what it sends: once it's on your broker, Settings, Help/About, Download Debug Capture has its messages. Please [open an issue](https://github.com/smcneece/petlibro-local/issues) with it (it has no passwords, but check it for anything you'd rather not share).
+
 ## Air Smart Feeder (PLAF108, beta)
 
 Built from one owner's capture of the real PetLibro cloud talking to a feeder (firmware 2.0.14, hardware 1.0.0), and run on that same feeder against Petlibro Local with its own broker. Serial prefix `AF04`; the MQTT model, in the topics and in `DEVICE_START_EVENT`, is `PLAF108`. It connects with plain MQTT on port 1883 like the other feeders, so the DNS override works for it. It is added as a Granary device (the app shows the Granary type, with the model name PLAF108 learned from the feeder's own messages).

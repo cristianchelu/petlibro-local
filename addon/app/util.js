@@ -191,6 +191,12 @@ function isAirFeeder(device) {
   return (device?.serial || "").toUpperCase().startsWith("AF04") || device?.wire_model === "PLAF108";
 }
 
+// Granary 2 Vision (PLAF205), a camera feeder handled as a Granary and recognised by the model it reports
+// (mirrors granary.is_plaf205). The dual-bowl one gets an amount per bowl in Overview.
+function isPlaf205(device) {
+  return device?.wire_model === "PLAF205";
+}
+
 function fmtPortions(n, gramsPerPortion, unit) {
   if (unit === "cup") return fmtCups(n);
   if (unit === "ml") return `${Math.round(n * FEED_ML_PER_PORTION * 10) / 10} ml`;

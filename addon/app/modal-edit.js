@@ -205,7 +205,9 @@ const PREFIX_IMAGE_MODELS = {
 };
 // The model a device reports in its own messages (wire_model) wins when a picture for
 // it is bundled: some models may share a serial prefix (Granary 2 feeders seen with
-// AF03 serials). PLAF105, PLAF205 (Granary 2) and PLAF305 (Granary 2 X) pictures are bundled ahead of support.
+// AF03 serials). The Granary 2 Vision (PLAF205) is handled as a Granary (its serial prefix is
+// not known, so its picture follows once the feeder's own messages name the model). PLAF105
+// (Granary 2) and PLAF305 (Granary 2 X) pictures are bundled ahead of support.
 const IMAGE_MODELS = ["plaf103", "plaf105", "plaf108", "plaf109", "plaf203", "plaf205", "plaf301", "plaf305", "plwf106", "plwf116", "plwf305"];
 // Color choices that differ from the device type's, by picture model.
 const _DUAL_BOWL_VARIANTS = [{ value: "b", label: "Black" }, { value: "w", label: "White" },

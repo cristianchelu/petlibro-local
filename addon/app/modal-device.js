@@ -251,6 +251,13 @@ function buildOverviewTab(device) {
     const lockOn     = !!device.disableHardwareButton;
     const volume     = device.volume ?? 50;
     const air        = isAirFeeder(device);
+    // Dual-bowl PLAF205 (the dual-bowl color picked in Edit Device): an amount per bowl.
+    const bowlFeed   = isPlaf205(device) && String(device.variant || "").endsWith("d");
+    const bowlOpts   = (id, label) => `
+        <label style="white-space:nowrap;font-size:13px;color:var(--pl-subtext)" for="${id}">${label}</label>
+        <select class="form-input" id="${id}" style="width:96px">
+          ${[0, ..._portionRange(device)].map(n => `<option value="${n}"${n === 1 ? " selected" : ""}>${n ? fmtPortions(n, device.calibrated_grams_per_portion, device.feed_unit) : "0"}</option>`).join("")}
+        </select>`;
     return `<div class="detail-stats">
       <div class="detail-stat" style="padding:8px 14px">
         <div class="detail-stat-label">${t("overview.food_level")}</div>
@@ -270,6 +277,15 @@ function buildOverviewTab(device) {
         </select>
         <button class="btn-primary" id="btn-feed-now" style="flex:1">${t("overview.feed_now")}</button>
       </div>
+      ${bowlFeed ? `<div style="margin-top:12px">
+        <div style="font-size:13px;color:var(--pl-subtext);margin-bottom:6px">${t("overview.bowl_feed_heading")}</div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          ${bowlOpts("feeder-portions-left", t("overview.bowl_left"))}
+          ${bowlOpts("feeder-portions-right", t("overview.bowl_right"))}
+          <button class="btn-secondary" id="btn-feed-bowls" style="flex:1">${t("overview.bowl_feed")}</button>
+        </div>
+        <div style="font-size:12px;color:var(--pl-subtext);margin-top:6px;line-height:1.4">${t("overview.bowl_feed_hint")}</div>
+      </div>` : ""}
     </div>
     <div class="toggle-list" style="margin-top:16px">
       <div class="toggle-row">
@@ -1408,6 +1424,23 @@ function wireDeviceTabHandlers(tabName) {
           feedNow.textContent = t("overview.failed");
         }
         setTimeout(() => { feedNow.textContent = t("overview.feed_now"); feedNow.disabled = false; }, 2000);
+      };
+    }
+    const feedBowls = document.getElementById("btn-feed-bowls");
+    if (feedBowls) {
+      feedBowls.onclick = async () => {
+        const left = parseInt(document.getElementById("feeder-portions-left").value) || 0;
+        const right = parseInt(document.getElementById("feeder-portions-right").value) || 0;
+        if (!left && !right) return;
+        feedBowls.textContent = t("overview.feeding");
+        feedBowls.disabled = true;
+        try {
+          await api("POST", `/api/devices/${d.serial}/command`, { _feed_bowls: { left, right } });
+          feedBowls.textContent = t("overview.sent");
+        } catch(e) {
+          feedBowls.textContent = t("overview.failed");
+        }
+        setTimeout(() => { feedBowls.textContent = t("overview.bowl_feed"); feedBowls.disabled = false; }, 2000);
       };
     }
     if (openLid) {

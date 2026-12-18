@@ -25,6 +25,7 @@ Everything is under `dl/<model>/<serial>/device/`, where `<model>` is the MQTT m
 | Polar Wet Food Feeder | AF05 | PLAF109 |
 | Granary Smart Camera Feeder (basic support, no video) | AF03 | PLAF203 |
 | Air Smart Feeder (beta) | AF04 | PLAF108 |
+| Granary 2 Vision (experimental, see below) | not known | PLAF205 |
 
 Each channel has two directions, `post` (the device sends) and `sub` (the cloud, or you, send to the device):
 
@@ -153,6 +154,18 @@ Source: `addon/app/devices.py`, search `_granary_settings_bundle` and `_PREFIX_W
 ## Camera feeders (PLAF203)
 
 Petlibro Local has basic support (one owner's capture, nothing else tested), so I can't vouch for most of this. The model is also documented by [rgnv/haos-petlibro-local](https://github.com/rgnv/haos-petlibro-local) and [tannerln7/Petlibro-Home-Assistant](https://github.com/tannerln7/Petlibro-Home-Assistant). One detail from rgnv matters if you build your own server: newer firmware (3.1.49 and later) is reported to wait for a reply to its `BINDING` message, sent on `system/post`, before it sends `DEVICE_START_EVENT`. The reply is `{"cmd":"BINDING","msgId":"<same>","code":0}` on `system/sub`. The video is not carried over MQTT; it uses a separate peer-to-peer connection.
+
+## Granary 2 Vision (PLAF205), experimental
+
+Everything here was read from the feeder's firmware (`af205.bin`), not seen on the wire, so it is neither **observed** nor **reported** in the sense above. Setup notes are in the [device notes](devices.md#granary-2-vision-plaf205-experimental).
+
+- **Connection:** MQTT 3.1.1, client id the serial, keepalive 60 s, clean session, no last will, a username and password from the feeder's setup data. By default over TLS on port 8883 with a client certificate; plain on 1883 once byte `0x10` of its `CERT` setting is 0.
+- **Topics:** the usual `dl/PLAF205/<serial>/device/<channel>/post` for `heart`, `config`, `event`, `service`, `system`, `ota` and `ntp`. It subscribes to `dl/PLAF205/<serial>/device/+/sub` and to `dl/PLAF205/device/broadcast/sub` (what arrives on the broadcast topic is not known).
+- **Messages:** every message it sends carries `msgId` (the serial plus a counter) and `ts`. It reads the `cmd` of what it receives, whatever the channel, and answers on a `post` topic with the same `msgId` and a `code` (0 is accepted). `HEARTBEAT` carries `rssi`, `wifiType` and `count`, `NTP` asks for the time and expects the usual answer.
+- **Commands it understands:** `MANUAL_FEEDING_SERVICE`, `FEEDING_PLAN_SERVICE`, `PAUSE_FREE_FEED_SERVICE`, `SWITCH_DOOR_SERVICE`, `BOWL_WEIGHT_CLEAR_SERVICE`, `ATTR_SET_SERVICE`, `ATTR_GET_SERVICE`, `PET_PROFILE_SERVICE`, `PLAY_VOICE_SERVICE`, `DEVICE_CONFIG_SYNC`, `SERVER_CONFIG_GET`, `SERVER_CONFIG_PUSH`, `NTP`, `NTP_SYNC`, `OTA_UPGRADE`, `DEVICE_REBOOT`, `RESTORE`, `BINDING`, `UNBIND`, `WIFI_CHANGE_SERVICE`, `WIFI_RECONNECT_SERVICE`, `WAKEUP_CAMERA`, `DEVICE_CAMERA_GIMBAL_CONTROL`, `DEVICE_CAMERA_AUDIO_CONTROL`, `DEVICE_CAMERA_VIDEO_CONTROL`, `PTZ_CONTROL_SERVICE`, `DEVICE_FILE_UPLOAD_EVENT`, `DEVICE_HTTP_TOKEN_EVENT`, `CLOUD_STORAGE_SERVICE`, `DEVICE_BENEFITS_EVENT`, `DEVICE_FUNCTION_TEST_SERVICE`, `EMBEDDING_RECALC_SERVICE` and `EXCUTE_SHELL_CMD_SERVICE` (spelled that way). Many of these are probably shared with other camera models.
+- **Fields the firmware reads:** `MANUAL_FEEDING_SERVICE` takes `grainNum`, `leftGrainNum` and `rightGrainNum`, and `action` `STOP`. `SWITCH_DOOR_SERVICE` requires `barnDoorState`. `ATTR_SET_SERVICE` takes `feedingMode` (`NONE`, `NORMAL`, `PLAN`, `FREE`, `ANTI_SNATCH` or `SPECIAL_PET`), `petFeedingMode`, `petFeedingModePetId`, and for free feeding `freeDailyMaxNum`, `freePerGrainNum`, `freeWaitSeconds`, `freeLeftoverWeight`, `freeMinValidWeight` and `freePauseTimeoutCount`, among others. The layout of a `FEEDING_PLAN_SERVICE` plan for this model is not known.
+
+Source: `addon/app/devices.py`, search `send_bowl_feed` and `_ack_binding`, and `tools/af205_tls_flag.py`.
 
 ## Contributing
 

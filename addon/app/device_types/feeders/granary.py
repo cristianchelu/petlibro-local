@@ -41,13 +41,23 @@ def is_air(cfg: dict) -> bool:
     return serial.startswith("AF04") or cfg.get("wire_model") == "PLAF108"
 
 
+def is_plaf205(cfg: dict) -> bool:
+    """Granary 2 Vision (PLAF205), a camera feeder handled as a Granary. Known only from its firmware
+    (af205.bin), not from a capture: it is recognised by the model in its own topics
+    (dl/PLAF205/...), since its serial prefix is not known. Its feed command also
+    takes leftGrainNum/rightGrainNum next to grainNum (see devices.send_bowl_feed)."""
+    return cfg.get("wire_model") == "PLAF205"
+
+
 def power_confirmed(cfg: dict) -> bool:
     """powerType is confirmed on the plain Granary (PLAF103) only. The camera
     Granary (PLAF203, serial AF03, handled as a Granary) sent 2, then 1, then 3
     within one boot in the only capture, so no power alert or sensor for it yet.
-    The Air (PLAF108) reported 2 at boot with a full battery in its only capture."""
+    The Air (PLAF108) reported 2 at boot with a full battery in its only capture.
+    The Granary 2 Vision (PLAF205) has never been captured, so nothing is assumed for it either."""
     serial = str(cfg.get("serial") or "").upper()
-    return not serial.startswith("AF03") and cfg.get("wire_model") != "PLAF203" and not is_air(cfg)
+    return (not serial.startswith("AF03") and cfg.get("wire_model") not in ("PLAF203", "PLAF205")
+            and not is_air(cfg))
 
 MQTT_MODELS = {
     "granary": "PLAF103",

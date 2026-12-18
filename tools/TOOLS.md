@@ -31,6 +31,17 @@ Requires Python 3.9+ and aiomqtt (`pip install aiomqtt`).
 
 ---
 
+## af205_tls_flag.py — Turn off TLS on a Granary 2 Vision
+
+Shows or changes the byte that makes a Granary 2 Vision (PLAF205) use MQTT over TLS, in a copy of the
+feeder's settings database (`/oem/database/device_params_new.db`). With TLS off the feeder uses plain
+MQTT on port 1883 like the other models. It never talks to the feeder; you copy the file off and back
+yourself, which needs a root shell on the feeder. See [the device notes](../docs/devices.md#granary-2-vision-plaf205-experimental).
+
+Requires Python 3.9+, no extra packages.
+
+---
+
 ## feeder_probe.py — Interactive feeder command tool
 
 Connects to your local Mosquitto broker and lets you send MQTT commands to a feeder

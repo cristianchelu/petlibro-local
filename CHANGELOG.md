@@ -2,6 +2,10 @@
 
 For full release notes and details on each version, see the [GitHub Releases page](https://github.com/smcneece/petlibro-local/releases).
 
+## Unreleased
+- New: Granary 2 Vision (PLAF205), experimental. It's added as a Granary and recognized by the model it reports (`PLAF205`), since its serial prefix is not known yet. Feed Now, feeding schedules, Last Fed and the clock use the same messages as the other Granaries. A dual-bowl one (pick the dual-bowl color in Edit Device) also gets an amount per bowl in the Overview tab. No power alerts and no camera video. Built from the feeder's firmware, not from a capture, and not run on a real feeder yet. Out of the box this feeder only talks MQTT over TLS to Petlibro's cloud, so it needs a one-time change on the feeder first; docs/devices.md has the steps and the new `tools/af205_tls_flag.py` makes the change in a copy of its settings database
+- Camera feeders that send `BINDING` when they connect (reported for PLAF203 firmware 3.1.49 and later, and in the PLAF205 firmware) now get the reply they wait for before they report themselves started
+
 ## 2026.12.3
 - Fixed: Water Level read about 600 ml too high on the Dockstream 2 and the 2.5 L Dockstream (WF01), because the fountain weighs its container along with the water (reported and measured by Peter1994). The container's weight is now taken off in the app and in Home Assistant. 600 g is used for both models; for an exact figure, the Maintenance tab has a new Empty Container setting. **Your Water Level will drop by about 600 ml once after updating**, so adjust any automation that compares it with a number. Drinks were never affected. The cordless and RFID fountains are unchanged, since I have no empty reading from either
 - Fixed: the Low water alert could never go off on the 2.5 L Dockstream while its container was on, because its alert level is less than the empty container weighs. On the Dockstream 2 it goes off at the same point as before. The Alert Threshold in the Maintenance tab is now the amount of water left, so it shows a lower number than before on the Dockstream 2
